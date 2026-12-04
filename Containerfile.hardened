@@ -1,0 +1,5 @@
+FROM scratch
+
+COPY openbao-plugin-secrets-github /openbao-plugin-secrets-github
+
+ENTRYPOINT ["/openbao-plugin-secrets-github"]

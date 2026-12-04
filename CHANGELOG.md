@@ -1,0 +1,89 @@
+# Changelog
+
+## [0.1.6](https://github.com/rknightion/openbao-plugin-secrets-github/compare/v0.1.5...v0.1.6) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** build with Go 1.27.4 ([#103](https://github.com/rknightion/openbao-plugin-secrets-github/issues/103)) ([76353d4](https://github.com/rknightion/openbao-plugin-secrets-github/commit/76353d4f6084bee8ba89c22fd5ceb7bdf361e594))
+* **deps:** update module github.com/prometheus/common to v0.74.0 ([#114](https://github.com/rknightion/openbao-plugin-secrets-github/issues/114)) ([9c93914](https://github.com/rknightion/openbao-plugin-secrets-github/commit/9c93914d09448f8bb9e957485e408504334f4d1d))
+
+## [0.1.5](https://github.com/rknightion/openbao-plugin-secrets-github/compare/v0.1.4...v0.1.5) (2026-10-30)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/prometheus/common to v0.73.1 ([#92](https://github.com/rknightion/openbao-plugin-secrets-github/issues/92)) ([6f43e74](https://github.com/rknightion/openbao-plugin-secrets-github/commit/6f43e74b7a3fdc83e412c6e2e651f001458dac3c))
+
+## [0.1.4](https://github.com/rknightion/openbao-plugin-secrets-github/compare/v0.1.3...v0.1.4) (2026-10-28)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/prometheus/common to v0.73.0 ([#87](https://github.com/rknightion/openbao-plugin-secrets-github/issues/87)) ([3b6721e](https://github.com/rknightion/openbao-plugin-secrets-github/commit/3b6721e76083c101cef9af00d3aaa425fb169e86))
+* **token:** forward token minting from standbys to the active node ([#84](https://github.com/rknightion/openbao-plugin-secrets-github/issues/84)) ([711c62f](https://github.com/rknightion/openbao-plugin-secrets-github/commit/711c62f59ebbdc57c06268a8533daf45b02fa6e1))
+
+## [0.1.3](https://github.com/rknightion/openbao-plugin-secrets-github/compare/v0.1.2...v0.1.3) (2026-10-21)
+
+
+### Bug Fixes
+
+* author is Rob Knight, not Rob Knighton ([fc667a4](https://github.com/rknightion/openbao-plugin-secrets-github/commit/fc667a42a899cf837a4173c706154f3dfa5e830a))
+* **deps:** Go 1.27.2 and golang.org/x/net v0.60.0 for the stdlib and HTTP/2 fixes ([0f93946](https://github.com/rknightion/openbao-plugin-secrets-github/commit/0f939461f214f8e01e55b880bb656890437f0669))
+* **deps:** update Go to 1.27.3 for certificate distrust ([164a822](https://github.com/rknightion/openbao-plugin-secrets-github/commit/164a822464f09fe297055e77c23ef5d717f9d4d0))
+* **deps:** update module github.com/openbao/openbao/api/v2 to v2.7.0 ([#44](https://github.com/rknightion/openbao-plugin-secrets-github/issues/44)) ([9ccb1e6](https://github.com/rknightion/openbao-plugin-secrets-github/commit/9ccb1e6b46723ee34b5059bde5a430144eef0d2c))
+* **deps:** update module github.com/openbao/openbao/api/v2 to v2.7.1 ([#59](https://github.com/rknightion/openbao-plugin-secrets-github/issues/59)) ([f5b9078](https://github.com/rknightion/openbao-plugin-secrets-github/commit/f5b9078d27fd1fa0afc8eee959c343d095090575))
+* **deps:** update module github.com/openbao/openbao/sdk/v2 to v2.7.0 ([#46](https://github.com/rknightion/openbao-plugin-secrets-github/issues/46)) ([94e2c48](https://github.com/rknightion/openbao-plugin-secrets-github/commit/94e2c48eca27e333dd9e453185f0729cf21566e0))
+* **deps:** update module github.com/openbao/openbao/sdk/v2 to v2.7.1 ([#53](https://github.com/rknightion/openbao-plugin-secrets-github/issues/53)) ([d156744](https://github.com/rknightion/openbao-plugin-secrets-github/commit/d156744fcd501ed3dd8117fc465f18d2a17769dd))
+* **deps:** update module github.com/prometheus/client_golang to v1.25.0 ([#62](https://github.com/rknightion/openbao-plugin-secrets-github/issues/62)) ([458eb33](https://github.com/rknightion/openbao-plugin-secrets-github/commit/458eb33dabc77216b1fd35a4dc4248df4749e778))
+* **deps:** update module github.com/prometheus/common to v0.71.0 ([#39](https://github.com/rknightion/openbao-plugin-secrets-github/issues/39)) ([0588008](https://github.com/rknightion/openbao-plugin-secrets-github/commit/05880083dcf4703e9f6b07fba775e25371e0740a))
+* **deps:** update module github.com/prometheus/common to v0.72.0 ([#58](https://github.com/rknightion/openbao-plugin-secrets-github/issues/58)) ([38dc1a9](https://github.com/rknightion/openbao-plugin-secrets-github/commit/38dc1a9a36e71ffc4225fb21a5c37b9d6af8ce4a))
+* **deps:** update module github.com/prometheus/common to v0.72.1 ([#63](https://github.com/rknightion/openbao-plugin-secrets-github/issues/63)) ([50c6d48](https://github.com/rknightion/openbao-plugin-secrets-github/commit/50c6d488b73e2a041ca97b40328d870c9abc778c))
+
+## [0.1.2](https://github.com/rknightion/openbao-plugin-secrets-github/compare/v0.1.1...v0.1.2) (2026-08-08)
+
+
+### Features
+
+* mint release-please's token from the OpenBao broker ([f2c66f0](https://github.com/rknightion/openbao-plugin-secrets-github/commit/f2c66f0dcd0a7659d30c3703d0639e8b6b9223c4)), closes [#23](https://github.com/rknightion/openbao-plugin-secrets-github/issues/23)
+
+
+### Bug Fixes
+
+* bump Go to 1.26.5, gate CI on govulncheck, drop the PAT from publish ([8f3ab17](https://github.com/rknightion/openbao-plugin-secrets-github/commit/8f3ab17f72130eec6213be5205c4b4efc15162c6)), closes [#25](https://github.com/rknightion/openbao-plugin-secrets-github/issues/25)
+* **deps:** update module github.com/bradleyfalzon/ghinstallation/v2 to v2.19.0 ([#18](https://github.com/rknightion/openbao-plugin-secrets-github/issues/18)) ([20f0e40](https://github.com/rknightion/openbao-plugin-secrets-github/commit/20f0e40e5e2f31f1e303b790f357116e08b7e095))
+* **deps:** update module github.com/prometheus/client_golang to v1.24.1 ([#19](https://github.com/rknightion/openbao-plugin-secrets-github/issues/19)) ([4b46c0e](https://github.com/rknightion/openbao-plugin-secrets-github/commit/4b46c0e2702e25284b02cdbc038acc8a8ed9fe72))
+* harden publish.yml and correct the reproducibility claim ([77a2801](https://github.com/rknightion/openbao-plugin-secrets-github/commit/77a2801d3743c1e0af729800fdfb3acfc39442bc))
+
+## [0.1.1](https://github.com/rknightion/openbao-plugin-secrets-github/compare/v0.1.0...v0.1.1) (2026-08-07)
+
+
+### Bug Fixes
+
+* attach release assets via gh release upload, not action-gh-release ([d51b756](https://github.com/rknightion/openbao-plugin-secrets-github/commit/d51b75697f4cc026554098b7e0e4eb21d93554f2)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+* restore linker-injected build metadata dropped with .goreleaser.yml ([515a239](https://github.com/rknightion/openbao-plugin-secrets-github/commit/515a2392f8714295b812c2a6800afc49160aeb16)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+* split publish out of release.yml, gated on the release event not action outputs ([48f9f1e](https://github.com/rknightion/openbao-plugin-secrets-github/commit/48f9f1ed8216f4f4a0d5f60bff45c5d1fb71c7cc)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+* use the release-please PAT to update an existing release's assets ([4751660](https://github.com/rknightion/openbao-plugin-secrets-github/commit/47516609b38a64fb91deae4d2437c9372418dca1)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+
+## 0.1.0 (2026-08-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* port to the OpenBao SDK
+
+### Features
+
+* add hashed token to responses for correlation with GitHub audit logs ([#163](https://github.com/rknightion/openbao-plugin-secrets-github/issues/163)) ([0ee76ab](https://github.com/rknightion/openbao-plugin-secrets-github/commit/0ee76ab625aaa0fa5fbd36074e662caf016c90b9))
+* added a configuration key [hide_repository_metadata] that, if set to true, will minimize the [token.data.repositories] to [token.data.repositories.names] to avoid high memory consumption ([#114](https://github.com/rknightion/openbao-plugin-secrets-github/issues/114)) ([9bfbd38](https://github.com/rknightion/openbao-plugin-secrets-github/commit/9bfbd38431cd4fc3b2403975dd2b63841668a7f3))
+* initializes proxy for Transport if needed ([#146](https://github.com/rknightion/openbao-plugin-secrets-github/issues/146)) ([6ddeeb4](https://github.com/rknightion/openbao-plugin-secrets-github/commit/6ddeeb43cc95a3bdbb23d7cf99cebb89245db1b8))
+* port to the OpenBao SDK ([8f44f3f](https://github.com/rknightion/openbao-plugin-secrets-github/commit/8f44f3f16d90e07297d0d7fc55165140c61d43cf)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+
+
+### Bug Fixes
+
+* client timeouts with &gt;250 repositories ([#161](https://github.com/rknightion/openbao-plugin-secrets-github/issues/161)) ([5ce15ec](https://github.com/rknightion/openbao-plugin-secrets-github/commit/5ce15ecfa5a054a150267a9322d76f2815ee3e62))
+* drop stale upstream config and restart module versioning at v0.1.0 ([d850cef](https://github.com/rknightion/openbao-plugin-secrets-github/commit/d850cef87d40781d4f1cbdd74001930d3f65b5b0)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+* keep release-please in 0.x territory for breaking-change commits ([c798aac](https://github.com/rknightion/openbao-plugin-secrets-github/commit/c798aaca7fc049f677423aa962b6b63eb2fb5963)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+* pin the first release-please release to 0.1.0 ([5c02fbc](https://github.com/rknightion/openbao-plugin-secrets-github/commit/5c02fbcd1b198f624c99fdb35b2299aab2080caa)), closes [#1](https://github.com/rknightion/openbao-plugin-secrets-github/issues/1)
+* Use a case-insensitive organization name lookup ([#156](https://github.com/rknightion/openbao-plugin-secrets-github/issues/156)) ([109f340](https://github.com/rknightion/openbao-plugin-secrets-github/commit/109f340c4955450c25113e941f97b5555686544c))
