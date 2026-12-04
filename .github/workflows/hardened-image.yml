@@ -16,7 +16,10 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Build plugin binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o openbao-plugin-secrets-github .
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -ldflags "-X github.com/rknightion/openbao-plugin-secrets-github/github.projectName=openbao-plugin-secrets-github -X github.com/rknightion/openbao-plugin-secrets-github/github.projectDocs=https://github.com/zeus-dusk/openbao-plugin-secrets-github" \
+            -o openbao-plugin-secrets-github .
       - name: Record binary checksum
         run: sha256sum openbao-plugin-secrets-github | tee binary.sha256
       - uses: docker/setup-buildx-action@v3
