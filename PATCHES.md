@@ -23,3 +23,12 @@ unchanged with the substituted constants.
 Build: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` (Go 1.27.4).
 Image: `Containerfile.hardened` (FROM scratch), built by
 `.github/workflows/hardened-image.yml` → `ghcr.io/zeus-dusk/openbao-plugin-secrets-github`.
+
+## Local build fix: ldflags for projectName/projectDocs (2026-12-04)
+The hardened image build originally ran plain `go build`, leaving the
+linker-injected `projectName` empty. The plugin sends it as the HTTP
+User-Agent on every GitHub API call; GitHub rejects requests without a
+User-Agent (403 "Request forbidden by administrative rules"), so every
+token mint failed. Fixed in .github/workflows/hardened-image.yml by passing
+-X ...github.projectName / projectDocs. Verified end-to-end: minted
+installation token returns HTTP 200 from api.github.com.
