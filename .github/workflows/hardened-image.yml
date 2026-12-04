@@ -30,4 +30,6 @@ jobs:
           context: .
           file: Containerfile.hardened
           push: true
-          tags: ghcr.io/zeus-dusk/openbao-plugin-secrets-github:hardened-0.1.6
+          tags: |
+            ghcr.io/zeus-dusk/openbao-plugin-secrets-github:v0.1.6-hardened
+            ghcr.io/zeus-dusk/openbao-plugin-secrets-github:hardened-0.1.6
