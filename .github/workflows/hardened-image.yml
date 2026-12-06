@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - name: Build plugin binary
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o openbao-plugin-secrets-github .
       - name: Record binary checksum
