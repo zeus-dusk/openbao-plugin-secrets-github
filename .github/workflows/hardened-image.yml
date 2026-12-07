@@ -18,8 +18,19 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build plugin binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o openbao-plugin-secrets-github .
+      - name: Resolve hardened tag from release-please manifest
+        id: tag
+        run: |
+          v=$(jq -r '."."' .release-please-manifest.json)
+          [ -n "$v" ] && [ "$v" != null ] || { echo "no version in manifest" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Build plugin binary (reproducible)
+        # -trimpath + -buildvcs=false keep the binary byte-identical across
+        # rebuilds of the same source. Without them the VCS commit and build
+        # paths are embedded, so every push changes the sha while the version
+        # stays put — the control-repo promotion lane fail-closes on that
+        # (version unchanged, sha differs = tag reuse).
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o openbao-plugin-secrets-github .
       - name: Record binary checksum
         run: sha256sum openbao-plugin-secrets-github | tee binary.sha256
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -33,4 +44,4 @@ jobs:
           context: .
           file: Containerfile.hardened
           push: true
-          tags: ghcr.io/zeus-dusk/openbao-plugin-secrets-github:hardened-0.1.6
+          tags: ghcr.io/zeus-dusk/openbao-plugin-secrets-github:hardened-${{ steps.tag.outputs.version }}
