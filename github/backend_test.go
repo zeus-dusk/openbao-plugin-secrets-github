@@ -2,7 +2,13 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,6 +56,30 @@ func TestFactory(t *testing.T) {
 	}
 }
 
+func TestBackend_SpecialPaths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SealWrapStorage", func(t *testing.T) {
+		t.Parallel()
+
+		b, _ := testBackend(t)
+
+		sp := b.SpecialPaths()
+		assert.Assert(t, sp != nil)
+		assert.Assert(t, is.Contains(sp.SealWrapStorage, pathPatternConfig))
+	})
+
+	t.Run("Unauthenticated", func(t *testing.T) {
+		t.Parallel()
+
+		b, _ := testBackend(t)
+
+		sp := b.SpecialPaths()
+		assert.Assert(t, sp != nil)
+		assert.DeepEqual(t, sp.Unauthenticated, []string{pathPatternInfo, pathPatternMetrics})
+	})
+}
+
 type failVerb int
 
 const (
@@ -85,7 +115,10 @@ func testBackend(t *testing.T, fvs ...failVerb) (*backend, logical.Storage) {
 	b, err := Factory(context.Background(), config)
 	assert.NilError(t, err)
 
-	return b.(*backend), config.StorageView
+	testBackend := b.(*backend)
+	testBackend.allowInsecureHTTP = false
+
+	return testBackend, config.StorageView
 }
 
 func TestBackend_Config(t *testing.T) {
@@ -240,13 +273,14 @@ func TestBackend_Client(t *testing.T) {
 		assert.Assert(t, entry != nil)
 		assert.NilError(t, storage.Put(ctx, entry))
 
-		// Invalidate the client while other goroutines get it. Client must
-		// never return a nil client without an error.
+		// Invalidate the client continuously while callers acquire it.
+		// Client must never return a nil client or closer alongside a nil error.
 		var (
-			clients sync.WaitGroup
-			nils    atomic.Int64
-			stop    = make(chan struct{})
-			stopped = make(chan struct{})
+			clients    sync.WaitGroup
+			nils       atomic.Int64
+			nilClosers atomic.Int64
+			stop       = make(chan struct{})
+			stopped    = make(chan struct{})
 		)
 
 		go func() {
@@ -258,6 +292,7 @@ func TestBackend_Client(t *testing.T) {
 					return
 				default:
 					b.Invalidate(ctx, pathPatternConfig)
+					runtime.Gosched()
 				}
 			}
 		}()
@@ -278,9 +313,21 @@ func TestBackend_Client(t *testing.T) {
 
 					if client == nil {
 						nils.Add(1)
+					} else if client.AppID != testAppID1 {
+						t.Errorf("unexpected app_id: got %d, want %d", client.AppID, testAppID1)
+
+						if closer != nil {
+							closer()
+						}
+
+						return
 					}
 
-					closer()
+					if closer == nil {
+						nilClosers.Add(1)
+					} else {
+						closer()
+					}
 				}
 			}()
 		}
@@ -290,6 +337,413 @@ func TestBackend_Client(t *testing.T) {
 		<-stopped
 
 		assert.Equal(t, nils.Load(), int64(0))
+		assert.Equal(t, nilClosers.Load(), int64(0))
+	})
+
+	t.Run("ConcurrentCleanAndInvalidate", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+
+		b, storage := testBackend(t)
+		assert.Assert(t, b.Backend.Clean != nil)
+
+		entry, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+			AppID:   testAppID1,
+			PrvKey:  testPrvKeyValid,
+			BaseURL: testBaseURLValid,
+		})
+		assert.NilError(t, err)
+		assert.Assert(t, entry != nil)
+		assert.NilError(t, storage.Put(ctx, entry))
+
+		var (
+			clients    sync.WaitGroup
+			nils       atomic.Int64
+			nilClosers atomic.Int64
+			stop       = make(chan struct{})
+			stopped    = make(chan struct{})
+		)
+
+		go func() {
+			defer close(stopped)
+
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					if i%2 == 0 {
+						b.Cleanup(ctx)
+					} else {
+						b.Invalidate(ctx, pathPatternConfig)
+					}
+
+					runtime.Gosched()
+				}
+			}
+		}()
+
+		for range 8 {
+			clients.Add(1)
+
+			go func() {
+				defer clients.Done()
+
+				for range 500 {
+					client, closer, clientErr := b.Client(ctx, storage)
+					if clientErr != nil {
+						t.Error(clientErr)
+
+						return
+					}
+
+					if client == nil {
+						nils.Add(1)
+					} else if client.AppID != testAppID1 {
+						t.Errorf("unexpected app_id: got %d, want %d", client.AppID, testAppID1)
+
+						if closer != nil {
+							closer()
+						}
+
+						return
+					}
+
+					if closer == nil {
+						nilClosers.Add(1)
+					} else {
+						closer()
+					}
+				}
+			}()
+		}
+
+		clients.Wait()
+		close(stop)
+		<-stopped
+
+		assert.Equal(t, nils.Load(), int64(0))
+		assert.Equal(t, nilClosers.Load(), int64(0))
+	})
+
+	t.Run("ConcurrentConfigUpdate", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+
+		b, storage := testBackend(t)
+
+		entry, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+			AppID:   testAppID1,
+			PrvKey:  testPrvKeyValid,
+			BaseURL: testBaseURLValid,
+		})
+		assert.NilError(t, err)
+		assert.Assert(t, entry != nil)
+		assert.NilError(t, storage.Put(ctx, entry))
+
+		// Exercise real config writes and deletes concurrently with Client().
+		// Every call must return either a non-nil client with a closer or a
+		// clean client-creation error when config has been deleted.
+		var (
+			clients    sync.WaitGroup
+			nils       atomic.Int64
+			nilClosers atomic.Int64
+			stop       = make(chan struct{})
+			stopped    = make(chan struct{})
+		)
+
+		go func() {
+			defer close(stopped)
+
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+
+				var req *logical.Request
+				switch i % 3 {
+				case 0:
+					req = &logical.Request{
+						Storage:   storage,
+						Operation: logical.UpdateOperation,
+						Path:      pathPatternConfig,
+						Data: map[string]any{
+							keyAppID:   testAppID1,
+							keyPrvKey:  testPrvKeyValid,
+							keyBaseURL: testBaseURLValid,
+						},
+					}
+				case 1:
+					req = &logical.Request{
+						Storage:   storage,
+						Operation: logical.UpdateOperation,
+						Path:      pathPatternConfig,
+						Data: map[string]any{
+							keyAppID:   testAppID2,
+							keyPrvKey:  testPrvKeyValid,
+							keyBaseURL: testBaseURLValid,
+						},
+					}
+				case 2:
+					req = &logical.Request{
+						Storage:   storage,
+						Operation: logical.DeleteOperation,
+						Path:      pathPatternConfig,
+					}
+				}
+
+				resp, reqErr := b.HandleRequest(ctx, req)
+				if reqErr != nil {
+					t.Errorf("unexpected config request error: %v", reqErr)
+
+					return
+				}
+
+				if resp != nil && resp.IsError() {
+					t.Errorf("unexpected config error response: %v", resp.Error())
+
+					return
+				}
+			}
+		}()
+
+		for range 8 {
+			clients.Add(1)
+
+			go func() {
+				defer clients.Done()
+
+				for range 250 {
+					client, closer, err := b.Client(ctx, storage)
+					if err != nil {
+						if !strings.Contains(err.Error(), errClientCreate.Error()) {
+							t.Errorf("unexpected error: %v", err)
+
+							return
+						}
+
+						if client != nil || closer != nil {
+							t.Errorf("expected nil client and closer on error, got client=%v closer=%v", client != nil, closer != nil)
+
+							return
+						}
+
+						continue
+					}
+
+					if client == nil {
+						nils.Add(1)
+					} else if client.AppID != testAppID1 && client.AppID != testAppID2 {
+						t.Errorf("unexpected app_id: got %d, want %d or %d", client.AppID, testAppID1, testAppID2)
+
+						if closer != nil {
+							closer()
+						}
+
+						return
+					}
+
+					if closer == nil {
+						nilClosers.Add(1)
+					} else {
+						closer()
+					}
+				}
+			}()
+		}
+
+		clients.Wait()
+		close(stop)
+		<-stopped
+
+		assert.Equal(t, nils.Load(), int64(0))
+		assert.Equal(t, nilClosers.Load(), int64(0))
+	})
+
+	t.Run("ConcurrentCleanAndInvalidate", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+
+		b, storage := testBackend(t)
+		assert.Assert(t, b.Backend.Clean != nil)
+
+		entry, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+			AppID:   testAppID1,
+			PrvKey:  testPrvKeyValid,
+			BaseURL: testBaseURLValid,
+		})
+		assert.NilError(t, err)
+		assert.Assert(t, entry != nil)
+		assert.NilError(t, storage.Put(ctx, entry))
+
+		var (
+			clients    sync.WaitGroup
+			nils       atomic.Int64
+			nilClosers atomic.Int64
+			stop       = make(chan struct{})
+			stopped    = make(chan struct{})
+		)
+
+		go func() {
+			defer close(stopped)
+
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					if i%2 == 0 {
+						b.Cleanup(ctx)
+					} else {
+						b.Invalidate(ctx, pathPatternConfig)
+					}
+
+					runtime.Gosched()
+				}
+			}
+		}()
+
+		for range 8 {
+			clients.Add(1)
+
+			go func() {
+				defer clients.Done()
+
+				for range 500 {
+					client, closer, clientErr := b.Client(ctx, storage)
+					if clientErr != nil {
+						t.Error(clientErr)
+
+						return
+					}
+
+					if client == nil {
+						nils.Add(1)
+					} else if client.AppID != testAppID1 {
+						t.Errorf("unexpected app_id: got %d, want %d", client.AppID, testAppID1)
+
+						if closer != nil {
+							closer()
+						}
+
+						return
+					}
+
+					if closer == nil {
+						nilClosers.Add(1)
+					} else {
+						closer()
+					}
+				}
+			}()
+		}
+
+		clients.Wait()
+		close(stop)
+		<-stopped
+
+		assert.Equal(t, nils.Load(), int64(0))
+		assert.Equal(t, nilClosers.Load(), int64(0))
+	})
+
+	t.Run("NoStaleClientAfterInvalidate", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+
+		for range 50 {
+			b, storage := testBackend(t)
+
+			entry1, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+				AppID:   testAppID1,
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			})
+			assert.NilError(t, err)
+			assert.NilError(t, storage.Put(ctx, entry1))
+
+			entry2, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+				AppID:   testAppID2,
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			})
+			assert.NilError(t, err)
+
+			var (
+				triggered   atomic.Bool
+				invalidated atomic.Bool
+				invDone     = make(chan struct{})
+			)
+
+			wrapped := &hookStorage{
+				Storage: storage,
+				onGet: func(ctx context.Context, key string) {
+					if key != pathPatternConfig || !triggered.CompareAndSwap(false, true) {
+						return
+					}
+
+					// Rotate config in storage while createClient still holds the
+					// write lock, then race Invalidate right behind it.
+					if putErr := storage.Put(ctx, entry2); putErr != nil {
+						t.Error(putErr)
+						close(invDone)
+
+						return
+					}
+
+					go func() {
+						defer close(invDone)
+
+						b.Invalidate(ctx, pathPatternConfig)
+						invalidated.Store(true)
+					}()
+				},
+			}
+
+			client, closer, err := b.Client(ctx, wrapped)
+			assert.NilError(t, err)
+			assert.Assert(t, client != nil)
+			assert.Assert(t, closer != nil)
+
+			inv := invalidated.Load()
+			appID := client.AppID
+
+			closer()
+			<-invDone
+
+			// While the caller held the read lock, if Invalidate had already
+			// completed, Client must not have returned the invalidated client.
+			if inv {
+				assert.Equal(t, appID, testAppID2)
+			}
+		}
+	})
+
+	t.Run("CancelledContext", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		b, storage := testBackend(t)
+
+		entry, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+			AppID:   testAppID1,
+			PrvKey:  testPrvKeyValid,
+			BaseURL: testBaseURLValid,
+		})
+		assert.NilError(t, err)
+		assert.NilError(t, storage.Put(context.Background(), entry))
+
+		client, closer, err := b.Client(ctx, storage)
+		assert.Equal(t, err, context.Canceled)
+		assert.Assert(t, is.Nil(client))
+		assert.Assert(t, closer == nil)
 	})
 
 	t.Run("FailedStorage", func(t *testing.T) {
@@ -320,5 +774,291 @@ func TestBackend_Client(t *testing.T) {
 		client, _, err := b.Client(ctx, storage)
 		assert.ErrorContains(t, err, errClientCreate.Error())
 		assert.Assert(t, is.Nil(client))
+	})
+}
+
+type hookStorage struct {
+	logical.Storage
+	onGet func(ctx context.Context, key string)
+}
+
+func (h *hookStorage) Get(ctx context.Context, key string) (*logical.StorageEntry, error) {
+	entry, err := h.Storage.Get(ctx, key)
+	if err == nil && h.onGet != nil {
+		h.onGet(ctx, key)
+	}
+
+	return entry, err
+}
+
+type closeIdlerRoundTripper struct {
+	closed atomic.Int64
+}
+
+func (r *closeIdlerRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, context.Canceled
+}
+
+func (r *closeIdlerRoundTripper) CloseIdleConnections() {
+	r.closed.Add(1)
+}
+
+type connTrackingServer struct {
+	*httptest.Server
+
+	mu     sync.Mutex
+	idle   map[net.Conn]struct{}
+	closed map[net.Conn]struct{}
+	notify chan struct{}
+}
+
+func newConnTrackingServer(t *testing.T) *connTrackingServer {
+	t.Helper()
+
+	s := &connTrackingServer{
+		idle:   make(map[net.Conn]struct{}),
+		closed: make(map[net.Conn]struct{}),
+		notify: make(chan struct{}, 1),
+	}
+
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/"+testPath:
+			w.Header().Set("Content-Type", "application/json")
+
+			body, err := json.Marshal(map[string]any{
+				"token":      testToken,
+				"expires_at": testTokenExp,
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+
+				return
+			}
+
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write(body)
+		case r.Method == http.MethodDelete && r.URL.Path == "/installation/token":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	ts.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		s.mu.Lock()
+
+		switch state {
+		case http.StateIdle:
+			s.idle[c] = struct{}{}
+		case http.StateClosed:
+			s.closed[c] = struct{}{}
+		}
+
+		s.mu.Unlock()
+
+		select {
+		case s.notify <- struct{}{}:
+		default:
+		}
+	}
+	ts.StartTLS()
+
+	s.Server = ts
+	t.Cleanup(ts.Close)
+
+	return s
+}
+
+func (s *connTrackingServer) waitForIdle(t *testing.T, want int) {
+	t.Helper()
+
+	s.waitForCount(t, "idle", want, func() int {
+		return len(s.idle)
+	})
+}
+
+func (s *connTrackingServer) waitForClosed(t *testing.T, want int) {
+	t.Helper()
+
+	s.waitForCount(t, "closed", want, func() int {
+		return len(s.closed)
+	})
+}
+
+func (s *connTrackingServer) waitForCount(t *testing.T, label string, want int, countFn func() int) {
+	t.Helper()
+
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
+	for {
+		s.mu.Lock()
+		got := countFn()
+		s.mu.Unlock()
+
+		if got >= want {
+			return
+		}
+
+		select {
+		case <-s.notify:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %d %s connections (got %d)", want, label, got)
+		}
+	}
+}
+
+func TestBackend_CleanAndInvalidate_CloseIdleConnections(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CleanRegisteredAndIdempotentOnNilClient", func(t *testing.T) {
+		t.Parallel()
+
+		b, _ := testBackend(t)
+		assert.Assert(t, b.Backend.Clean != nil)
+
+		b.Cleanup(context.Background())
+
+		b.clientLock.RLock()
+		client := b.client
+		b.clientLock.RUnlock()
+
+		assert.Assert(t, is.Nil(client))
+	})
+
+	cases := []struct {
+		name string
+		act  func(ctx context.Context, b *backend)
+	}{
+		{
+			name: "Clean",
+			act: func(ctx context.Context, b *backend) {
+				b.Cleanup(ctx)
+			},
+		},
+		{
+			name: "Invalidate",
+			act: func(ctx context.Context, b *backend) {
+				b.Invalidate(ctx, pathPatternConfig)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"ClosesRealIdleConnections", func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			ts := newConnTrackingServer(t)
+			b, storage := testBackend(t)
+
+			assert.Assert(t, b.Backend.Clean != nil)
+
+			entry, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+				AppID:   testAppID1,
+				PrvKey:  testPrvKeyValid,
+				BaseURL: ts.URL,
+			})
+			assert.NilError(t, err)
+			assert.NilError(t, storage.Put(ctx, entry))
+
+			client, closer, err := b.Client(ctx, storage)
+			assert.NilError(t, err)
+			trustTestServer(t, client, ts.Server)
+
+			_, err = client.Token(ctx, &tokenRequest{InstallationID: testInsID1})
+			assert.NilError(t, err)
+
+			_, err = client.RevokeToken(ctx, testToken)
+			assert.NilError(t, err)
+
+			closer()
+
+			ts.waitForIdle(t, 2)
+
+			ts.mu.Lock()
+			closedBefore := len(ts.closed)
+			ts.mu.Unlock()
+			assert.Equal(t, closedBefore, 0)
+
+			tc.act(ctx, b)
+
+			b.clientLock.RLock()
+			replaced := b.client
+			b.clientLock.RUnlock()
+			assert.Assert(t, is.Nil(replaced))
+
+			ts.waitForClosed(t, 2)
+		})
+
+		t.Run(tc.name+"ClosesCustomRoundTrippers", func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			b, storage := testBackend(t)
+
+			assert.Assert(t, b.Backend.Clean != nil)
+
+			entry, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+				AppID:   testAppID1,
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			})
+			assert.NilError(t, err)
+			assert.NilError(t, storage.Put(ctx, entry))
+
+			client, closer, err := b.Client(ctx, storage)
+			assert.NilError(t, err)
+
+			installRT := &closeIdlerRoundTripper{}
+			revokeRT := &closeIdlerRoundTripper{}
+			client.installationsClient.Transport = installRT
+			client.revocationClient.Transport = revokeRT
+			closer()
+
+			tc.act(ctx, b)
+
+			assert.Equal(t, installRT.closed.Load(), int64(1))
+			assert.Equal(t, revokeRT.closed.Load(), int64(1))
+
+			b.clientLock.RLock()
+			replaced := b.client
+			b.clientLock.RUnlock()
+			assert.Assert(t, is.Nil(replaced))
+		})
+	}
+
+	t.Run("InvalidateNonConfigKeyKeepsClientAndConnections", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		b, storage := testBackend(t)
+
+		entry, err := logical.StorageEntryJSON(pathPatternConfig, &Config{
+			AppID:   testAppID1,
+			PrvKey:  testPrvKeyValid,
+			BaseURL: testBaseURLValid,
+		})
+		assert.NilError(t, err)
+		assert.NilError(t, storage.Put(ctx, entry))
+
+		client, closer, err := b.Client(ctx, storage)
+		assert.NilError(t, err)
+
+		installRT := &closeIdlerRoundTripper{}
+		revokeRT := &closeIdlerRoundTripper{}
+		client.installationsClient.Transport = installRT
+		client.revocationClient.Transport = revokeRT
+		closer()
+
+		b.Invalidate(ctx, "other")
+
+		assert.Equal(t, installRT.closed.Load(), int64(0))
+		assert.Equal(t, revokeRT.closed.Load(), int64(0))
+
+		b.clientLock.RLock()
+		retained := b.client
+		b.clientLock.RUnlock()
+		assert.Equal(t, retained, client)
 	})
 }

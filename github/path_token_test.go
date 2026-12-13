@@ -20,7 +20,7 @@ func testBackendPathTokenWrite(t *testing.T, op logical.Operation) {
 
 	t.Run("FailedValidation", func(t *testing.T) {
 		t.Parallel()
-		testFieldValidation(t, op, pathPatternConfig)
+		testFieldValidation(t, op, pathPatternToken)
 	})
 
 	t.Run("HappyPath", func(t *testing.T) {
@@ -28,7 +28,7 @@ func testBackendPathTokenWrite(t *testing.T, op logical.Operation) {
 
 		b, storage := testBackend(t)
 
-		ts := httptest.NewServer(http.HandlerFunc(
+		ts := httptest.NewTLSServer(http.HandlerFunc(
 			func(w http.ResponseWriter, _ *http.Request) {
 				t.Helper()
 
@@ -53,6 +53,7 @@ func testBackendPathTokenWrite(t *testing.T, op logical.Operation) {
 			},
 		})
 		assert.NilError(t, err)
+		trustBackendTestServer(t, b, storage, ts)
 
 		r, err := b.HandleRequest(context.Background(), &logical.Request{
 			Storage:   storage,
@@ -121,44 +122,127 @@ func testBackendPathTokenWrite(t *testing.T, op logical.Operation) {
 	t.Run("EmptyConstraints", func(t *testing.T) {
 		t.Parallel()
 
-		b, storage := testBackend(t)
-
-		ts := httptest.NewServer(http.HandlerFunc(
-			func(_ http.ResponseWriter, _ *http.Request) {
-				t.Error("empty constraints must not reach GitHub")
-			}),
-		)
-		defer ts.Close()
-
-		_, err := b.HandleRequest(context.Background(), &logical.Request{
-			Storage:   storage,
-			Operation: logical.CreateOperation,
-			Path:      pathPatternConfig,
-			Data: map[string]any{
-				keyAppID:   testAppID1,
-				keyPrvKey:  testPrvKeyValid,
-				keyBaseURL: ts.URL,
+		cases := []struct {
+			name   string
+			key    string
+			value  any
+			expErr string
+		}{
+			{
+				name:   "RepositoriesEmptySlice",
+				key:    keyRepos,
+				value:  []any{},
+				expErr: keyRepos + " cannot be empty",
 			},
-		})
-		assert.NilError(t, err)
+			{
+				name:   "RepositoriesEmptyMap",
+				key:    keyRepos,
+				value:  map[string]any{},
+				expErr: keyRepos + " cannot be empty",
+			},
+			{
+				name:   "RepositoriesEmptyString",
+				key:    keyRepos,
+				value:  "",
+				expErr: keyRepos + " cannot be empty",
+			},
+			{
+				name:   "RepositoriesNil",
+				key:    keyRepos,
+				value:  nil,
+				expErr: keyRepos + " cannot be empty",
+			},
+			{
+				name:   "RepositoryIDsEmptySlice",
+				key:    keyRepoIDs,
+				value:  []any{},
+				expErr: keyRepoIDs + " cannot be empty",
+			},
+			{
+				name:   "RepositoryIDsEmptyMap",
+				key:    keyRepoIDs,
+				value:  map[string]any{},
+				expErr: keyRepoIDs + " cannot be empty",
+			},
+			{
+				name:   "RepositoryIDsEmptyString",
+				key:    keyRepoIDs,
+				value:  "",
+				expErr: keyRepoIDs + " cannot be empty",
+			},
+			{
+				name:   "RepositoryIDsNil",
+				key:    keyRepoIDs,
+				value:  nil,
+				expErr: keyRepoIDs + " cannot be empty",
+			},
+			{
+				name:   "PermissionsEmptySlice",
+				key:    keyPerms,
+				value:  []any{},
+				expErr: keyPerms + " cannot be empty",
+			},
+			{
+				name:   "PermissionsEmptyMap",
+				key:    keyPerms,
+				value:  map[string]any{},
+				expErr: keyPerms + " cannot be empty",
+			},
+			{
+				name:   "PermissionsEmptyString",
+				key:    keyPerms,
+				value:  "",
+				expErr: "Field validation failed",
+			},
+			{
+				name:   "PermissionsNil",
+				key:    keyPerms,
+				value:  nil,
+				expErr: keyPerms + " cannot be empty",
+			},
+		}
 
-		for _, key := range []string{keyRepos, keyRepoIDs, keyPerms} {
-			for _, value := range []any{[]any{}, nil} {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				b, storage := testBackend(t)
+
+				ts := httptest.NewTLSServer(http.HandlerFunc(
+					func(_ http.ResponseWriter, _ *http.Request) {
+						t.Error("empty constraints must not reach GitHub")
+					}),
+				)
+				defer ts.Close()
+
+				_, err := b.HandleRequest(context.Background(), &logical.Request{
+					Storage:   storage,
+					Operation: logical.CreateOperation,
+					Path:      pathPatternConfig,
+					Data: map[string]any{
+						keyAppID:   testAppID1,
+						keyPrvKey:  testPrvKeyValid,
+						keyBaseURL: ts.URL,
+					},
+				})
+				assert.NilError(t, err)
+				trustBackendTestServer(t, b, storage, ts)
+
 				r, err := b.HandleRequest(context.Background(), &logical.Request{
 					Storage:   storage,
 					Operation: op,
 					Path:      pathPatternToken,
 					Data: map[string]any{
 						keyInstallationID: testInsID1,
-						key:               value,
+						tc.key:            tc.value,
 					},
 				})
 
 				assert.NilError(t, err)
 				assert.Assert(t, r != nil)
 				assert.Assert(t, r.IsError())
-				assert.ErrorContains(t, r.Error(), key+" "+errEmptyConstraint.Error())
-			}
+				assert.ErrorContains(t, r.Error(), tc.expErr)
+			})
 		}
 	})
 
@@ -200,7 +284,7 @@ func testBackendPathTokenWrite(t *testing.T, op logical.Operation) {
 
 		b, storage := testBackend(t)
 
-		ts := httptest.NewServer(http.HandlerFunc(
+		ts := httptest.NewTLSServer(http.HandlerFunc(
 			func(w http.ResponseWriter, _ *http.Request) {
 				t.Helper()
 				w.WriteHeader(http.StatusUnprocessableEntity)
@@ -219,6 +303,7 @@ func testBackendPathTokenWrite(t *testing.T, op logical.Operation) {
 			},
 		})
 		assert.NilError(t, err)
+		trustBackendTestServer(t, b, storage, ts)
 
 		r, err := b.HandleRequest(context.Background(), &logical.Request{
 			Storage:   storage,

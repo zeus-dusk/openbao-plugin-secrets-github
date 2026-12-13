@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -35,12 +37,8 @@ Display GitHub secrets plugin metrics in a Prometheus exposition format.
 
 In addition to standard Go metrics, the following custom metrics are exposed:
 - %s_request_duration_seconds: a summary of token request latency and status
-- %s_installations_duration_seconds: a summary of installations request latency and status
-- %s_revocation_request_duration_seconds: a summary of token revocation request latency and status
-- %s_skipped_repositories_total: a counter of repositories dropped from token
-  requests because the installation could not access them
 - %s_build_info: a constant with useful build information
-`, prefixMetrics, prefixMetrics, prefixMetrics, prefixMetrics, prefixMetrics)
+`, prefixMetrics, prefixMetrics)
 
 // requestDuration records useful metric data about backend token requests.
 var requestDuration = prometheus.NewSummaryVec(prometheus.SummaryOpts{
@@ -51,10 +49,10 @@ var requestDuration = prometheus.NewSummaryVec(prometheus.SummaryOpts{
 
 // skippedRepositories counts repositories dropped from token requests because
 // GitHub reported them as nonexistent or inaccessible to the installation.
-var skippedRepositories = prometheus.NewCounterVec(prometheus.CounterOpts{
+var skippedRepositories = prometheus.NewCounter(prometheus.CounterOpts{
 	Name: fmt.Sprintf("%s_skipped_repositories_total", prefixMetrics),
 	Help: "Total repositories dropped from Vault GitHub token requests as inaccessible.",
-}, []string{keyInstallationID})
+})
 
 // installationsDuration records useful metric data about installation requests.
 var installationsDuration = prometheus.NewSummaryVec(prometheus.SummaryOpts{
@@ -80,6 +78,24 @@ func init() {
 		skippedRepositories,
 		revokeDuration,
 	)
+}
+
+// observeTokenRequest records token mint latency using strictly bounded boolean
+// labels so caller-supplied identifiers never create unbounded series or leak
+// on the unauthenticated /metrics endpoint.
+func observeTokenRequest(
+	success, hasInstallationID, hasOrgName bool,
+	constraints tokenConstraints,
+	duration time.Duration,
+) {
+	requestDuration.With(prometheus.Labels{
+		labelSuccess:      strconv.FormatBool(success),
+		keyOrgName:        strconv.FormatBool(hasOrgName),
+		keyInstallationID: strconv.FormatBool(hasInstallationID),
+		keyPerms:          strconv.FormatBool(len(constraints.Permissions) > 0),
+		keyRepoIDs:        strconv.FormatBool(len(constraints.RepositoryIDs) > 0),
+		keyRepos:          strconv.FormatBool(len(constraints.Repositories) > 0),
+	}).Observe(duration.Seconds())
 }
 
 func (b *backend) pathMetrics() *framework.Path {

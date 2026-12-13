@@ -1,6 +1,10 @@
 package github
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"strings"
 	"testing"
 
@@ -43,13 +47,46 @@ urinuwKBgQCnXeqv8R4Rc3AVYK4PPGhkJHdO603HLwyWKjZaTT5voHUr19gQs9uW
 WW+XkxRkmQ3GiAFzrwM/aI/86E2+ZNQNHvKQ+3MYh0/npuJgumszNWlmwWfxZV5o
 VLzTE2sMc4ivGY2f9WcCvOIVXwYnKbDOTDJ0GicdWPljnRsZSNBxKQ==
 -----END RSA PRIVATE KEY-----`
-	testBaseURLValid   = githubPublicAPI
-	testBaseURLOther   = "https://github.example.com/api/v3"
-	testBaseURLInvalid = "not a valid url"
+	testBaseURLValid          = githubPublicAPI
+	testBaseURLOther          = "https://github.example.com/api/v3"
+	testBaseURLInvalid        = "not a valid url"
+	testErrBaseURLNeedsPrvKey = Error("prv_key must be provided when changing base_url")
 )
+
+func generateTestRSAPrvKey(t *testing.T) string {
+	t.Helper()
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.NilError(t, err)
+
+	return strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})))
+}
+
+func TestParseBaseURLAllowsExplicitDevelopmentHTTP(t *testing.T) {
+	t.Parallel()
+
+	const developmentURL = "http://localhost/api/v3"
+
+	baseURL, err := parseBaseURL(developmentURL, true)
+	assert.NilError(t, err)
+	assert.Equal(t, baseURL.String(), developmentURL)
+}
+
+func TestParseBaseURLRejectsRemoteDevelopmentHTTP(t *testing.T) {
+	t.Parallel()
+
+	baseURL, err := parseBaseURL("http://github.example.com/api/v3", true)
+	assert.ErrorContains(t, err, errInsecureBaseURLLocal.Error())
+	assert.Assert(t, baseURL == nil)
+}
 
 func TestConfig_Update(t *testing.T) {
 	t.Parallel()
+
+	secondPrvKey := generateTestRSAPrvKey(t)
 
 	cases := []struct {
 		err     error
@@ -123,6 +160,43 @@ func TestConfig_Update(t *testing.T) {
 			err:     errUnableToParseBaseURL,
 		},
 		{
+			name: "BaseURLHTTP",
+			new:  &Config{},
+			exp:  &Config{},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: "http://github.example.com/api/v3",
+				},
+			},
+			changed: false,
+			err:     errBaseURLMustUseHTTPS,
+		},
+		{
+			name: "BaseURLHostless",
+			new:  &Config{},
+			exp:  &Config{},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: "https:///api/v3",
+				},
+			},
+			changed: false,
+			err:     errBaseURLMissingHost,
+		},
+		{
+			name: "BaseURLCanonicalizesHTTPSScheme",
+			new:  &Config{},
+			exp: &Config{
+				BaseURL: testBaseURLOther,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: "HTTPS://github.example.com/api/v3",
+				},
+			},
+			changed: true,
+		},
+		{
 			name: "BaseURLChangeWithoutPrvKey",
 			new: &Config{
 				PrvKey:  testPrvKeyValid,
@@ -138,10 +212,118 @@ func TestConfig_Update(t *testing.T) {
 				},
 			},
 			changed: false,
-			err:     errBaseURLNeedsPrvKey,
+			err:     testErrBaseURLNeedsPrvKey,
 		},
 		{
-			name: "BaseURLChangeWithPrvKey",
+			name: "BaseURLChangeToDefaultWithoutPrvKey",
+			new: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLOther,
+			},
+			exp: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLOther,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: testBaseURLValid,
+				},
+			},
+			changed: false,
+			err:     testErrBaseURLNeedsPrvKey,
+		},
+		{
+			name: "BaseURLChangeFromEmptyWithoutPrvKey",
+			new: &Config{
+				PrvKey: testPrvKeyValid,
+			},
+			exp: &Config{
+				PrvKey: testPrvKeyValid,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: testBaseURLValid,
+				},
+			},
+			changed: false,
+			err:     testErrBaseURLNeedsPrvKey,
+		},
+		{
+			name: "BaseURLChangeTrailingSlashWithoutPrvKey",
+			new: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			exp: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: testBaseURLValid + "/",
+				},
+			},
+			changed: false,
+			err:     testErrBaseURLNeedsPrvKey,
+		},
+		{
+			name: "BaseURLClearWithoutPrvKey",
+			new: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			exp: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: "",
+				},
+			},
+			changed: false,
+			err:     errUnableToParseBaseURL,
+		},
+		{
+			name: "BaseURLChangeWithInvalidPrvKeyLeavesConfigUnchanged",
+			new: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			exp: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: testBaseURLOther,
+					keyPrvKey:  "definitely not a PEM encoded private key",
+				},
+			},
+			changed: false,
+			err:     errKeyNotPEMFormat,
+		},
+		{
+			name: "BaseURLChangeWithEmptyPrvKeyLeavesConfigUnchanged",
+			new: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			exp: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: testBaseURLOther,
+					keyPrvKey:  "",
+				},
+			},
+			changed: false,
+			err:     errKeyNotPEMFormat,
+		},
+		{
+			name: "BaseURLChangeWithSamePrvKey",
 			new: &Config{
 				PrvKey:  testPrvKeyValid,
 				BaseURL: testBaseURLValid,
@@ -154,6 +336,24 @@ func TestConfig_Update(t *testing.T) {
 				Raw: map[string]any{
 					keyBaseURL: testBaseURLOther,
 					keyPrvKey:  testPrvKeyValid,
+				},
+			},
+			changed: true,
+		},
+		{
+			name: "BaseURLChangeWithNewPrvKey",
+			new: &Config{
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			exp: &Config{
+				PrvKey:  secondPrvKey,
+				BaseURL: testBaseURLOther,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: testBaseURLOther,
+					keyPrvKey:  secondPrvKey,
 				},
 			},
 			changed: true,
@@ -189,6 +389,26 @@ func TestConfig_Update(t *testing.T) {
 				},
 			},
 			changed: false,
+		},
+		{
+			name: "BaseURLUnchangedWithOtherFieldUpdateWithoutPrvKey",
+			new: &Config{
+				AppID:   testAppID1,
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			exp: &Config{
+				AppID:   testAppID2,
+				PrvKey:  testPrvKeyValid,
+				BaseURL: testBaseURLValid,
+			},
+			data: &framework.FieldData{
+				Raw: map[string]any{
+					keyBaseURL: testBaseURLValid,
+					keyAppID:   testAppID2,
+				},
+			},
+			changed: true,
 		},
 		{
 			name: "PrivateKeyNotPEMEncoded",

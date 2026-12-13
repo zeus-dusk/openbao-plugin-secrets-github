@@ -6,14 +6,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -22,8 +25,22 @@ import (
 const (
 	errBody                           = Error("error body")
 	errClientConfigNil                = Error("client configuration was nil")
+	errExpiredAccessToken             = Error("access token expires_at is not in the future")
+	errInvalidTokenExpiry             = Error("access token response missing valid expires_at")
+	errMissingRevokeToken             = Error("missing access token to revoke")
+	errInvalidRevocationURL           = Error("invalid token revocation URL")
+	errInvalidAPIURL                  = Error("invalid GitHub API URL")
+	errRevocationRedirect             = Error("token revocation redirect refused")
+	errInstallationAggregateBodyLimit = Error("installation aggregate response body limit exceeded")
+	errInstallationEntryLimit         = Error("installation entry limit exceeded")
+	errInstallationLinkHeaderLimit    = Error("installation link header limit exceeded")
+	errInstallationPageLimit          = Error("installation page limit exceeded")
+	errInstallationPageURLLimit       = Error("installation page URL limit exceeded")
+	errInstallationPaginationCycle    = Error("installation pagination cycle detected")
+	errInstallationPaginationTimeout  = Error("installation pagination duration limit exceeded")
 	errMissingTokenReq                = Error("missing access token request")
 	errParsingBaseURL                 = Error("parsing base URL")
+	errResponseBodyTooLarge           = Error("response body limit exceeded")
 	errUnableToBuildAccessTokenReq    = Error("unable to build access token request")
 	errUnableToBuildAccessTokenRevReq = Error("unable to build access token revocation request")
 	errUnableToBuildAccessTokenURL    = Error("unable to build access token URL")
@@ -47,9 +64,29 @@ const inaccessibleRepositoryMessage = "not accessible"
 // is remembered. A repository added to the installation is skipped until then.
 const uninstalledRepositoryTTL = 60 * time.Second
 
+// repositoryProbeConcurrency bounds the number of concurrent repository probes.
+const repositoryProbeConcurrency = 8
+
+const (
+	bestEffortRevokeLimit                  = 5 * time.Second
+	maxAccessTokenResponseBytes      int64 = 8 << 20
+	maxErrorResponseBytes            int64 = 16 << 10
+	maxInstallationLinkHeaderBytes         = 16 << 10
+	maxInstallationPageResponseBytes int64 = 4 << 20
+	maxInstallationPageURLBytes            = 8 << 10
+	maxInstallationResponseBytes     int64 = 32 << 20
+	maxInstallationEntries                 = 10_000
+	maxInstallationPages                   = 100
+	maxInstallationFetchDuration           = 30 * time.Second
+)
+
 // Client encapsulates an HTTP client for talking to the configured GitHub App.
 type Client struct {
 	*Config
+
+	// apiBaseURL is the configured API origin and path prefix that every
+	// response-directed request must remain within.
+	apiBaseURL *url.URL
 
 	// RevocationURL is the access token revocation URL for this client.
 	revocationURL *url.URL
@@ -62,48 +99,47 @@ type Client struct {
 	// installation token requests.
 	installationsClient *http.Client
 
+	// installationsTransport is the underlying HTTP transport wrapped by
+	// ghinstallation.AppsTransport, which does not expose CloseIdleConnections.
+	installationsTransport *http.Transport
+
 	// InstallationsURL is the installations operations URL for this client.
 	installationsURL *url.URL
 
 	// URL is the access token URL template for this client.
 	accessTokenURLTemplate string
 
-	// baseURL is the parsed base URL for GitHub API requests.
-	baseURL *url.URL
-
 	// uninstalledRepos remembers, per installation, repositories a probe found
-	// uninstalled until the stored expiry (a time.Time), so later token requests
-	// drop them up front. The client is rebuilt on a config change, which clears it.
+	// uninstalled, so repeated requests skip them without re-probing until TTL.
 	uninstalledRepos sync.Map
 }
+
+const requestTimeout = 10 * time.Second
 
 // NewClient returns a newly constructed client from the provided config and
 // with sensible default transport settings. It will error if it fails to
 // validate necessary configuration formats like URIs and PEM encoded private
 // keys.
 func NewClient(config *Config) (*Client, error) {
+	return newClient(config, false)
+}
+
+func newClient(config *Config, allowInsecureHTTP bool) (*Client, error) {
 	if config == nil {
 		return nil, errClientConfigNil
 	}
-
-	// A sensible request timeout.
-	reqTimeout := time.Millisecond * 10000
 
 	// Initialise a new transport instead of using Go's default. This transport
 	// has explicit timeouts and sensible defaults for max connections per host
 	// (i.e. their zero values—unlimited—since the plugin typically only deals
 	// with one host).
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout: reqTimeout / 4,
-		}).DialContext,
-		TLSHandshakeTimeout: reqTimeout / 4,
-		Proxy:               http.ProxyFromEnvironment,
-	}
+	transport := newHTTPTransport()
 
 	// Create an GitHub App installation authenticated clone of transport.
+	installationsTransport := transport.Clone()
+
 	authenticatedTransport, err := ghinstallation.NewAppsTransport(
-		transport.Clone(),
+		installationsTransport,
 		int64(config.AppID),
 		[]byte(config.PrvKey),
 	)
@@ -111,31 +147,204 @@ func NewClient(config *Config) (*Client, error) {
 		return nil, err
 	}
 
-	baseURL, err := url.ParseRequestURI(config.BaseURL)
+	baseURL, err := parseBaseURL(config.BaseURL, allowInsecureHTTP)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", errParsingBaseURL, err)
 	}
 
-	installationsURL := baseURL.ResolveReference(&url.URL{Path: "app/installations"})
+	// Ensure baseURL has a trailing slash so ResolveReference preserves any
+	// configured path prefix (such as /api/v3 on GitHub Enterprise Server).
+	resolvedBaseURL := *baseURL
+	resolvedBaseURL.Path = strings.TrimRight(resolvedBaseURL.Path, "/") + "/"
 
-	return &Client{
-		Config:        config,
-		revocationURL: baseURL.ResolveReference(&url.URL{Path: "installation/token"}),
-		revocationClient: &http.Client{
-			Timeout:   reqTimeout,
-			Transport: transport,
-		},
-		baseURL:          baseURL,
+	if resolvedBaseURL.RawPath != "" {
+		resolvedBaseURL.RawPath = strings.TrimRight(resolvedBaseURL.RawPath, "/") + "/"
+	}
+
+	installationsURL := resolvedBaseURL.ResolveReference(&url.URL{Path: "app/installations"})
+
+	revocationURL, err := parseRevocationURL(
+		allowInsecureHTTP, resolvedBaseURL.ResolveReference(&url.URL{Path: "installation/token"}).String(),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	client := &Client{Config: config,
+		revocationURL:    revocationURL,
+		revocationClient: newHTTPRevocationClient(transport, revocationURL),
+		apiBaseURL:       &resolvedBaseURL,
 		installationsURL: installationsURL,
 		installationsClient: &http.Client{
-			Timeout:   reqTimeout,
+			Timeout:   requestTimeout,
 			Transport: authenticatedTransport,
 		},
+		installationsTransport: installationsTransport,
 		accessTokenURLTemplate: fmt.Sprintf(
 			"%s/%%v/access_tokens",
 			strings.TrimSuffix(installationsURL.String(), "/"),
 		),
+	}
+
+	// AppsTransport signs each request, including any redirect followed by this client.
+	client.installationsClient.CheckRedirect = client.checkRedirect
+
+	return client, nil
+}
+
+func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errInvalidAPIURL
+	}
+
+	return c.validateAPIURL(req.URL)
+}
+
+func (c *Client) validateAPIURL(target *url.URL) error {
+	if target == nil || c.apiBaseURL == nil || target.User != nil || target.Opaque != "" {
+		return errInvalidAPIURL
+	}
+
+	if !strings.EqualFold(target.Scheme, c.apiBaseURL.Scheme) ||
+		!strings.EqualFold(target.Hostname(), c.apiBaseURL.Hostname()) ||
+		target.Port() != c.apiBaseURL.Port() ||
+		!urlPathWithinPrefix(target.Path, c.apiBaseURL.Path) {
+		return errInvalidAPIURL
+	}
+
+	return nil
+}
+
+func urlPathWithinPrefix(targetPath, prefixPath string) bool {
+	if strings.Contains(targetPath, `\`) {
+		return false
+	}
+
+	targetPath = canonicalURLPath(targetPath)
+	prefixPath = canonicalURLPath(prefixPath)
+
+	return prefixPath == "/" || targetPath == prefixPath || strings.HasPrefix(targetPath, prefixPath+"/")
+}
+
+func canonicalURLPath(urlPath string) string {
+	if urlPath == "" {
+		return "/"
+	}
+
+	return path.Clean("/" + strings.TrimPrefix(urlPath, "/"))
+}
+
+// newRevocationClient constructs a client that can revoke a leased token
+// without consulting mutable backend configuration.
+func newRevocationClient(rawRevocationURL string, allowInsecureHTTP bool) (*Client, error) {
+	revocationURL, err := parseRevocationURL(allowInsecureHTTP, rawRevocationURL)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Client{
+		revocationURL:    revocationURL,
+		revocationClient: newHTTPRevocationClient(newHTTPTransport(), revocationURL),
 	}, nil
+}
+
+func newHTTPTransport() *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: requestTimeout / 4,
+		}).DialContext,
+		TLSHandshakeTimeout: requestTimeout / 4,
+		Proxy:               http.ProxyFromEnvironment,
+	}
+}
+
+func newHTTPRevocationClient(transport http.RoundTripper, revocationURL *url.URL) *http.Client {
+	return &http.Client{
+		Timeout:   requestTimeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 || !sameOrigin(req.URL, revocationURL) {
+				return errRevocationRedirect
+			}
+
+			return nil
+		},
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		originPort(a) == originPort(b)
+}
+
+func originPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+
+	return "80"
+}
+
+// parseRevocationURL accepts HTTPS destinations and loopback HTTP destinations
+// used by local development and tests. Credentials, queries, and fragments are
+// never valid parts of the GitHub token revocation endpoint.
+func parseRevocationURL(allowInsecureHTTP bool, rawRevocationURL string) (*url.URL, error) {
+	revocationURL, err := parseBaseURL(rawRevocationURL, allowInsecureHTTP)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", errInvalidRevocationURL, err)
+	}
+
+	if revocationURL.User != nil || revocationURL.RawQuery != "" ||
+		revocationURL.Fragment != "" || strings.Contains(rawRevocationURL, "#") {
+		return nil, errInvalidRevocationURL
+	}
+
+	return revocationURL, nil
+}
+
+// CloseIdleConnections closes any idle connections held by the client's
+// underlying HTTP transports.
+func (c *Client) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+
+	if c.revocationClient != nil {
+		c.revocationClient.CloseIdleConnections()
+	}
+
+	if c.installationsClient != nil {
+		c.installationsClient.CloseIdleConnections()
+		closeAppsTransportClient(c.installationsClient.Transport)
+	}
+
+	if c.installationsTransport != nil {
+		c.installationsTransport.CloseIdleConnections()
+	}
+}
+
+func closeAppsTransportClient(tr http.RoundTripper) {
+	appTr, ok := tr.(*ghinstallation.AppsTransport)
+	if !ok || appTr == nil {
+		return
+	}
+
+	if inner, innerOK := appTr.Client.(*http.Client); innerOK {
+		if inner != nil {
+			inner.CloseIdleConnections()
+		}
+
+		return
+	}
+
+	if closer, closerOK := appTr.Client.(interface{ CloseIdleConnections() }); closerOK && closer != nil {
+		closer.CloseIdleConnections()
+	}
 }
 
 type tokenRequest struct {
@@ -277,12 +486,7 @@ func (c *Client) tokenSkippingInaccessible(
 	return res, nil
 }
 
-// mint performs a single access token request. The returned status is the HTTP
-// status code of the response, or zero if no response was received.
-func (c *Client) mint( //nolint:cyclop,funlen
-	ctx context.Context,
-	tokReq *tokenRequest,
-) (*logical.Response, int, error) {
+func (c *Client) mint(ctx context.Context, tokReq *tokenRequest) (*logical.Response, int, error) { //nolint:cyclop,funlen
 	accessTokenURL, err := c.accessTokenURLForInstallationID(tokReq.InstallationID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s: %w", errUnableToBuildAccessTokenURL, err)
@@ -315,40 +519,39 @@ func (c *Client) mint( //nolint:cyclop,funlen
 	defer res.Body.Close() //nolint:errcheck
 
 	if statusCode(res.StatusCode).Unsuccessful() {
-		var bodyBytes []byte
-
-		if bodyBytes, err = io.ReadAll(res.Body); err != nil {
-			return nil, res.StatusCode, fmt.Errorf("%s: %w", errUnableToCreateAccessToken, err)
-		}
-
-		bodyErr := fmt.Errorf("%s: %s", res.Status, string(bodyBytes))
-
-		return nil, res.StatusCode, fmt.Errorf("%s: %w", errUnableToCreateAccessToken, bodyErr)
+		return nil, res.StatusCode, fmt.Errorf(
+			"%s: %w",
+			errUnableToCreateAccessToken,
+			boundedUpstreamError(res.Status, res.Body),
+		)
 	}
 
 	var resData map[string]any
-	if err = json.NewDecoder(res.Body).Decode(&resData); err != nil {
+	if _, err = decodeBoundedJSON(res.Body, maxAccessTokenResponseBytes, &resData); err != nil {
 		return nil, res.StatusCode, fmt.Errorf("%w: %v", errUnableToDecodeAccessTokenRes, err)
+	}
+
+	tokenStr, ok := resData["token"].(string)
+	if !ok || strings.TrimSpace(tokenStr) == "" {
+		return nil, res.StatusCode, fmt.Errorf("%w: missing token in response", errUnableToDecodeAccessTokenRes)
+	}
+
+	ttl, err := parseTokenTTL(resData["expires_at"])
+	if err != nil {
+		c.revokeBestEffort(ctx, tokenStr)
+
+		return nil, res.StatusCode, err
 	}
 
 	// If excluding repository metadata, reduce memory consumption by trimming
 	// it to a simple list of repository names.
 	if c.ExcludeRepositoryMetadata {
-		if repositoriesKey, ok := resData["repositories"]; ok {
-			var (
-				repos     = repositoriesKey.([]any)
-				repoNames = make([]any, 0, len(repos))
-			)
-
-			for _, repo := range repos {
-				repoNames = append(repoNames, repo.(map[string]any)["name"])
-			}
-
-			resData["repositories"] = repoNames
+		if repos, hasRepos := resData["repositories"].([]any); hasRepos {
+			resData["repositories"] = trimRepositoryMetadata(repos)
 		}
 	}
 
-	if hashedToken, ok := hashedTokenFromValue(resData["token"]); ok {
+	if hashedToken, hasHash := hashedTokenFromValue(tokenStr); hasHash {
 		resData["hashed_token"] = hashedToken
 	}
 
@@ -360,162 +563,23 @@ func (c *Client) mint( //nolint:cyclop,funlen
 		tokRes.Data["org_name"] = tokReq.OrgName
 	}
 
-	// As per the issue request in https://git.io/JUhRk, return a Vault "lease"
-	// aligned to the GitHub token's `expires_at` field.
-	if expiresAt, ok := resData["expires_at"]; ok {
-		var expiresAtStr string
-
-		if expiresAtStr, ok = expiresAt.(string); ok {
-			var expiresAtTime time.Time
-
-			if expiresAtTime, err = time.Parse(time.RFC3339, expiresAtStr); err == nil {
-				tokRes.Secret = &logical.Secret{
-					InternalData: map[string]any{"secret_type": backendSecretType},
-					LeaseOptions: logical.LeaseOptions{
-						TTL: time.Until(expiresAtTime),
-					},
-				}
-			}
-		}
+	// Attach a non-renewable lease aligned to GitHub's `expires_at` field and
+	// persist the token in Secret.InternalData so revocation does not depend on
+	// client response data alone.
+	tokRes.Secret = &logical.Secret{
+		InternalData: map[string]any{
+			"secret_type": backendSecretType,
+			"token":       tokenStr, keyRevocationURL: c.revocationURL.String(),
+		},
+		LeaseOptions: logical.LeaseOptions{
+			TTL:       ttl,
+			MaxTTL:    ttl,
+			Renewable: false,
+		},
 	}
 
 	return tokRes, res.StatusCode, nil
 }
-
-func (c *Client) accessTokenURLForInstallationID(installationID int) (*url.URL, error) {
-	return url.ParseRequestURI(fmt.Sprintf(c.accessTokenURLTemplate, installationID))
-}
-
-func hashedTokenFromValue(token any) (string, bool) {
-	tokenStr, ok := token.(string)
-	if !ok || tokenStr == "" {
-		return "", false
-	}
-
-	hash := sha256.Sum256([]byte(tokenStr))
-
-	return base64.StdEncoding.EncodeToString(hash[:]), true
-}
-
-// ListInstallations retrieves a list of App installations associated with the
-// client. It returns a logical.Response containing a map where the keys are
-// account names and the values are corresponding installation IDs. In case of
-// an error during the fetch operation, it returns nil and the error.
-func (c *Client) ListInstallations(ctx context.Context) (*logical.Response, error) {
-	instResult, err := c.fetchInstallations(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	installations := make(map[string]any, len(instResult))
-	for _, v := range instResult {
-		installations[v.Account.Login] = v.ID
-	}
-
-	return &logical.Response{Data: installations}, nil
-}
-
-// installationID makes a round trip to the configured GitHub API in an attempt
-// to get the installation ID of the App.
-func (c *Client) installationID(ctx context.Context, orgName string) (int, error) {
-	instResult, err := c.fetchInstallations(ctx)
-	if err != nil {
-		return 0, err
-	}
-
-	for _, v := range instResult {
-		if strings.EqualFold(v.Account.Login, orgName) {
-			return v.ID, nil
-		}
-	}
-
-	return 0, errAppNotInstalled
-}
-
-// fetchInstallations makes a request to the GitHub API to fetch the installations.
-func (c *Client) fetchInstallations(ctx context.Context) ([]installation, error) {
-	var allInstallations []installation
-
-	url := c.installationsURL.String()
-	for url != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return nil, err
-		}
-
-		req.Header.Set("User-Agent", projectName)
-
-		// Perform the request, re-using the client's shared transport.
-		res, err := c.installationsClient.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", errUnableToGetInstallations, err)
-		}
-
-		defer res.Body.Close() //nolint:errcheck
-
-		if statusCode(res.StatusCode).Unsuccessful() {
-			var bodyBytes []byte
-
-			if bodyBytes, err = io.ReadAll(res.Body); err != nil {
-				return nil, fmt.Errorf("%s: %w", errUnableToGetInstallations, err)
-			}
-
-			bodyErr := fmt.Errorf("%s: %s", res.Status, string(bodyBytes))
-
-			return nil, fmt.Errorf("%s: %w", errUnableToGetInstallations, bodyErr)
-		}
-
-		var instResult []installation
-		if err = json.NewDecoder(res.Body).Decode(&instResult); err != nil {
-			return nil, fmt.Errorf("%s: %w", errUnableToDecodeInstallationsRes, err)
-		}
-
-		allInstallations = append(allInstallations, instResult...)
-
-		// Check for pagination
-		url = getNextPageURL(res.Header.Get("Link"))
-	}
-
-	return allInstallations, nil
-}
-
-// getNextPageURL parses the Link header to find the URL for the next page.
-func getNextPageURL(linkHeader string) string {
-	if linkHeader == "" {
-		return ""
-	}
-
-	links := strings.Split(linkHeader, ",")
-	for _, link := range links {
-		parts := strings.Split(strings.TrimSpace(link), ";")
-		if len(parts) < 2 {
-			continue
-		}
-
-		urlPart := strings.Trim(parts[0], "<>")
-		relPart := strings.TrimSpace(parts[1])
-
-		if relPart == `rel="next"` {
-			return urlPart
-		}
-	}
-
-	return ""
-}
-
-// Model the parts of a installations list response that we care about.
-type (
-	account struct {
-		Login string `json:"login"`
-	}
-	installation struct {
-		Account account `json:"account"`
-		ID      int     `json:"id"`
-	}
-)
-
-// repositoryProbeConcurrency bounds the number of concurrent repository probes.
-const repositoryProbeConcurrency = 8
 
 // accessibleRepositories splits the requested repositories into those the App
 // is installed on and those it is not. A repository is skipped only when GitHub
@@ -617,7 +681,7 @@ func (c *Client) installationOrg(ctx context.Context, tokReq *tokenRequest) (str
 // repositoryInstalled reports whether the App is installed on the repository,
 // using the App-authenticated repository installation endpoint.
 func (c *Client) repositoryInstalled(ctx context.Context, org, repo string) (bool, error) {
-	u := c.baseURL.JoinPath("repos", url.PathEscape(org), url.PathEscape(repo), "installation")
+	u := c.apiBaseURL.JoinPath("repos", url.PathEscape(org), url.PathEscape(repo), "installation")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -633,6 +697,8 @@ func (c *Client) repositoryInstalled(ctx context.Context, org, repo string) (boo
 
 	defer res.Body.Close() //nolint:errcheck
 
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxErrorResponseBytes))
+
 	switch {
 	case statusCode(res.StatusCode).Successful():
 		return true, nil
@@ -643,10 +709,506 @@ func (c *Client) repositoryInstalled(ctx context.Context, org, repo string) (boo
 	}
 }
 
+func parseTokenTTL(rawExpiresAt any) (time.Duration, error) {
+	expiresAtStr, ok := rawExpiresAt.(string)
+	if !ok || strings.TrimSpace(expiresAtStr) == "" {
+		return 0, errInvalidTokenExpiry
+	}
+
+	expiresAtTime, err := time.Parse(time.RFC3339, expiresAtStr)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", errInvalidTokenExpiry, err)
+	}
+
+	ttl := time.Until(expiresAtTime)
+	if ttl <= 0 {
+		return 0, errExpiredAccessToken
+	}
+
+	// OpenBao rounds lease durations to whole seconds and substitutes the mount's
+	// default TTL (32 days) when TTL is <= 0. Clamp sub-second positive lifetimes
+	// up to one second so a valid short-lived token never falls back to the mount
+	// default.
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+
+	return ttl, nil
+}
+
+func (c *Client) revokeBestEffort(ctx context.Context, token string) {
+	if c == nil || c.revocationURL == nil || c.revocationClient == nil {
+		return
+	}
+
+	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bestEffortRevokeLimit)
+	defer cancel()
+
+	_, _ = c.RevokeToken(revokeCtx, token)
+}
+
+func trimRepositoryMetadata(repos []any) []any {
+	repoNames := make([]any, 0, len(repos))
+
+	for _, repo := range repos {
+		repoMap, ok := repo.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		if name, hasName := repoMap["name"]; hasName {
+			repoNames = append(repoNames, name)
+		}
+	}
+
+	return repoNames
+}
+
+func (c *Client) accessTokenURLForInstallationID(installationID int) (*url.URL, error) {
+	return url.ParseRequestURI(fmt.Sprintf(c.accessTokenURLTemplate, installationID))
+}
+
+func hashedTokenFromValue(token any) (string, bool) {
+	tokenStr, ok := token.(string)
+	if !ok || tokenStr == "" {
+		return "", false
+	}
+
+	hash := sha256.Sum256([]byte(tokenStr))
+
+	return base64.StdEncoding.EncodeToString(hash[:]), true
+}
+
+// ListInstallations retrieves a list of App installations associated with the
+// client. It returns a logical.Response containing a map where the keys are
+// account names and the values are corresponding installation IDs. In case of
+// an error during the fetch operation, it returns nil and the error.
+func (c *Client) ListInstallations(ctx context.Context) (*logical.Response, error) {
+	instResult, err := c.fetchInstallations(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	installations := make(map[string]any, len(instResult))
+	for _, v := range instResult {
+		installations[v.Account.Login] = v.ID
+	}
+
+	return &logical.Response{Data: installations}, nil
+}
+
+// installationID makes a round trip to the configured GitHub API in an attempt
+// to get the installation ID of the App.
+func (c *Client) installationID(ctx context.Context, orgName string) (int, error) {
+	instResult, err := c.fetchInstallations(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	for _, v := range instResult {
+		if strings.EqualFold(v.Account.Login, orgName) {
+			return v.ID, nil
+		}
+	}
+
+	return 0, errAppNotInstalled
+}
+
+// fetchInstallations makes a request to the GitHub API to fetch the installations.
+func (c *Client) fetchInstallations(ctx context.Context) ([]installation, error) {
+	return c.fetchInstallationsWithLimits(ctx, installationFetchLimits{
+		maxPages:      maxInstallationPages,
+		maxEntries:    maxInstallationEntries,
+		maxLinkBytes:  maxInstallationLinkHeaderBytes,
+		maxPageBytes:  maxInstallationPageResponseBytes,
+		maxPageURL:    maxInstallationPageURLBytes,
+		maxTotalBytes: maxInstallationResponseBytes,
+		timeout:       maxInstallationFetchDuration,
+	})
+}
+
+type installationFetchLimits struct {
+	maxPages      int
+	maxEntries    int
+	maxLinkBytes  int
+	maxPageBytes  int64
+	maxPageURL    int
+	maxTotalBytes int64
+	timeout       time.Duration
+}
+
+func (c *Client) fetchInstallationsWithLimits(
+	ctx context.Context,
+	limits installationFetchLimits,
+) ([]installation, error) {
+	var allInstallations []installation
+
+	seenPageURLs := make(map[[sha256.Size]byte]struct{}, limits.maxPages)
+
+	var responseBytes int64
+
+	fetchCtx, cancel := installationFetchContext(ctx, limits.timeout)
+	defer cancel()
+
+	pageURL := c.installationsURL.String()
+	for pageURL != "" {
+		if err := checkInstallationFetchLimits(
+			fetchCtx,
+			pageURL,
+			seenPageURLs,
+			len(allInstallations),
+			responseBytes,
+			limits,
+		); err != nil {
+			return nil, fmt.Errorf("%s: %w", errUnableToGetInstallations, err)
+		}
+
+		seenPageURLs[installationPageKey(pageURL)] = struct{}{}
+		pageBodyLimit := min(limits.maxPageBytes, limits.maxTotalBytes-responseBytes)
+		entryLimit := limits.maxEntries - len(allInstallations)
+
+		instResult, nextPageURL, pageBytes, err := c.fetchInstallationsPage(
+			fetchCtx,
+			pageURL,
+			pageBodyLimit,
+			entryLimit,
+			limits.maxLinkBytes,
+		)
+		responseBytes += pageBytes
+
+		if err != nil {
+			if errors.Is(err, errResponseBodyTooLarge) && pageBodyLimit < limits.maxPageBytes {
+				return nil, fmt.Errorf(
+					"%s: %w: maximum is %d bytes",
+					errUnableToGetInstallations,
+					errInstallationAggregateBodyLimit,
+					limits.maxTotalBytes,
+				)
+			}
+
+			if cause := contextCause(fetchCtx); errors.Is(cause, errInstallationPaginationTimeout) {
+				return nil, fmt.Errorf("%s: %w", errUnableToGetInstallations, cause)
+			}
+
+			return nil, err
+		}
+
+		allInstallations = append(allInstallations, instResult...)
+		pageURL = nextPageURL
+	}
+
+	return allInstallations, nil
+}
+
+func (c *Client) fetchInstallationsPage(
+	ctx context.Context,
+	pageURL string,
+	bodyLimit int64,
+	entryLimit int,
+	linkHeaderLimit int,
+) ([]installation, string, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	if err == nil {
+		err = c.validateAPIURL(req.URL)
+	}
+
+	if err != nil {
+		return nil, "", 0, err
+	}
+
+	req.Header.Set("User-Agent", projectName)
+
+	// Perform the request, re-using the client's shared transport.
+	res, err := c.installationsClient.Do(req)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("%s: %w", errUnableToGetInstallations, err)
+	}
+
+	defer res.Body.Close() //nolint:errcheck
+
+	if statusCode(res.StatusCode).Unsuccessful() {
+		return nil, "", 0, fmt.Errorf(
+			"%s: %w",
+			errUnableToGetInstallations,
+			boundedUpstreamError(res.Status, res.Body),
+		)
+	}
+
+	instResult, responseBytes, err := decodeInstallations(
+		res.Body,
+		bodyLimit,
+		entryLimit,
+	)
+	if err != nil {
+		return nil, "", responseBytes, fmt.Errorf("%s: %w", errUnableToDecodeInstallationsRes, err)
+	}
+
+	nextPageURL, err := getNextPageURL(res.Header.Get("Link"), linkHeaderLimit)
+	if err != nil {
+		return nil, "", responseBytes, fmt.Errorf("%s: %w", errUnableToGetInstallations, err)
+	}
+
+	if nextPageURL != "" {
+		base := responseURL(res, req.URL)
+
+		next, err := c.resolveAPIURL(base, nextPageURL)
+		if err != nil {
+			return nil, "", responseBytes, fmt.Errorf("%s: %w", errUnableToGetInstallations, err)
+		}
+
+		nextPageURL = next.String()
+	}
+
+	return instResult, nextPageURL, responseBytes, nil
+}
+
+func responseURL(res *http.Response, fallback *url.URL) *url.URL {
+	if res.Request != nil && res.Request.URL != nil {
+		return res.Request.URL
+	}
+
+	return fallback
+}
+
+func installationFetchContext(
+	ctx context.Context,
+	timeout time.Duration,
+) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return nil, func() {}
+	}
+
+	timeoutErr := fmt.Errorf("%w: maximum is %s", errInstallationPaginationTimeout, timeout)
+
+	return context.WithTimeoutCause(ctx, timeout, timeoutErr)
+}
+
+func checkInstallationFetchLimits(
+	ctx context.Context,
+	pageURL string,
+	seenPageURLs map[[sha256.Size]byte]struct{},
+	entryCount int,
+	responseBytes int64,
+	limits installationFetchLimits,
+) error {
+	if cause := contextCause(ctx); cause != nil {
+		return cause
+	}
+
+	if len(pageURL) > limits.maxPageURL {
+		return fmt.Errorf("%w: maximum is %d bytes", errInstallationPageURLLimit, limits.maxPageURL)
+	}
+
+	if _, seen := seenPageURLs[installationPageKey(pageURL)]; seen {
+		return errInstallationPaginationCycle
+	}
+
+	if len(seenPageURLs) >= limits.maxPages {
+		return fmt.Errorf("%w: maximum is %d pages", errInstallationPageLimit, limits.maxPages)
+	}
+
+	if entryCount >= limits.maxEntries {
+		return fmt.Errorf("%w: maximum is %d entries", errInstallationEntryLimit, limits.maxEntries)
+	}
+
+	if responseBytes >= limits.maxTotalBytes {
+		return fmt.Errorf(
+			"%w: maximum is %d bytes",
+			errInstallationAggregateBodyLimit,
+			limits.maxTotalBytes,
+		)
+	}
+
+	return nil
+}
+
+func contextCause(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+
+	return context.Cause(ctx)
+}
+
+func installationPageKey(pageURL string) [sha256.Size]byte {
+	parsedURL, err := url.Parse(pageURL)
+	if err != nil {
+		return sha256.Sum256([]byte(pageURL))
+	}
+
+	parsedURL.Fragment = ""
+	parsedURL.RawQuery = parsedURL.Query().Encode()
+
+	return sha256.Sum256([]byte(parsedURL.String()))
+}
+
+func decodeInstallations(
+	body io.Reader,
+	bodyLimit int64,
+	entryLimit int,
+) ([]installation, int64, error) {
+	limitedBody := &io.LimitedReader{R: body, N: bodyLimit + 1}
+	decoder := json.NewDecoder(limitedBody)
+
+	openingToken, decodeErr := decoder.Token()
+
+	openingDelimiter, isDelimiter := openingToken.(json.Delim)
+	if decodeErr == nil && (!isDelimiter || openingDelimiter != '[') {
+		decodeErr = errors.New("expected a JSON array")
+	}
+
+	installations := make([]installation, 0, min(entryLimit, 100))
+	for decodeErr == nil && decoder.More() {
+		if len(installations) >= entryLimit {
+			decodeErr = fmt.Errorf("%w: maximum is %d entries", errInstallationEntryLimit, entryLimit)
+			break
+		}
+
+		var inst installation
+		if decodeErr = decoder.Decode(&inst); decodeErr == nil {
+			installations = append(installations, inst)
+		}
+	}
+
+	if decodeErr == nil {
+		_, decodeErr = decoder.Token()
+	}
+
+	responseBytes, decodeErr := finishBoundedDecode(limitedBody, bodyLimit, decodeErr)
+
+	return installations, responseBytes, decodeErr
+}
+
+func decodeBoundedJSON(body io.Reader, bodyLimit int64, value any) (int64, error) {
+	limitedBody := &io.LimitedReader{R: body, N: bodyLimit + 1}
+	decodeErr := json.NewDecoder(limitedBody).Decode(value)
+
+	return finishBoundedDecode(limitedBody, bodyLimit, decodeErr)
+}
+
+func finishBoundedDecode(
+	limitedBody *io.LimitedReader,
+	bodyLimit int64,
+	decodeErr error,
+) (int64, error) {
+	_, readErr := io.Copy(io.Discard, limitedBody)
+	responseBytes := bodyLimit + 1 - limitedBody.N
+
+	if responseBytes > bodyLimit {
+		return responseBytes, fmt.Errorf("%w: maximum is %d bytes", errResponseBodyTooLarge, bodyLimit)
+	}
+
+	if decodeErr != nil {
+		return responseBytes, decodeErr
+	}
+
+	return responseBytes, readErr
+}
+
+func boundedUpstreamError(status string, body io.Reader) error {
+	bodyBytes, err := io.ReadAll(io.LimitReader(body, maxErrorResponseBytes+1))
+	if err != nil {
+		return err
+	}
+
+	truncated := int64(len(bodyBytes)) > maxErrorResponseBytes
+	if truncated {
+		bodyBytes = bodyBytes[:maxErrorResponseBytes]
+	}
+
+	bodySummary := sanitizeUpstreamErrorBody(string(bodyBytes))
+	if truncated {
+		bodySummary = strings.TrimSpace(bodySummary + " [truncated]")
+	}
+
+	if bodySummary == "" {
+		return errors.New(status)
+	}
+
+	return fmt.Errorf("%s: %s", status, bodySummary)
+}
+
+func sanitizeUpstreamErrorBody(body string) string {
+	body = strings.ToValidUTF8(body, "\uFFFD")
+
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return ' '
+		}
+
+		return r
+	}, body))
+}
+
+func (c *Client) resolveAPIURL(baseURL *url.URL, reference string) (*url.URL, error) {
+	if baseURL == nil {
+		return nil, errInvalidAPIURL
+	}
+
+	referenceURL, err := url.Parse(reference)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", errInvalidAPIURL, err)
+	}
+
+	resolvedURL := baseURL.ResolveReference(referenceURL)
+	if err = c.validateAPIURL(resolvedURL); err != nil {
+		return nil, err
+	}
+
+	return resolvedURL, nil
+}
+
+// getNextPageURL parses the Link header to find the URL for the next page.
+func getNextPageURL(linkHeader string, linkHeaderLimit int) (string, error) {
+	if len(linkHeader) > linkHeaderLimit {
+		return "", fmt.Errorf(
+			"%w: maximum is %d bytes",
+			errInstallationLinkHeaderLimit,
+			linkHeaderLimit,
+		)
+	}
+
+	if linkHeader == "" {
+		return "", nil
+	}
+
+	links := strings.Split(linkHeader, ",")
+	for _, link := range links {
+		parts := strings.Split(strings.TrimSpace(link), ";")
+		if len(parts) < 2 {
+			continue
+		}
+
+		urlPart := strings.Trim(parts[0], "<>")
+		relPart := strings.TrimSpace(parts[1])
+
+		if relPart == `rel="next"` {
+			return urlPart, nil
+		}
+	}
+
+	return "", nil
+}
+
+// Model the parts of a installations list response that we care about.
+type (
+	account struct {
+		Login string `json:"login"`
+	}
+	installation struct {
+		Account account `json:"account"`
+		ID      int     `json:"id"`
+	}
+)
+
 // RevokeToken takes a valid access token and performs a revocation against
 // GitHub's APIs. If there are any failures on the wire or parsing request
 // and response object, an error is returned.
 func (c *Client) RevokeToken(ctx context.Context, token string) (*logical.Response, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errMissingRevokeToken
+	}
+
 	// Build the revocation request.
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.revocationURL.String(), nil)
 	if err != nil {
@@ -665,16 +1227,16 @@ func (c *Client) RevokeToken(ctx context.Context, token string) (*logical.Respon
 	defer res.Body.Close() //nolint:errcheck
 
 	if !statusCode(res.StatusCode).Revoked() {
-		var bodyBytes []byte
-
-		if bodyBytes, err = io.ReadAll(res.Body); err != nil {
-			return nil, fmt.Errorf("%s: %w", errUnableToRevokeAccessToken, err)
-		}
-
-		bodyErr := fmt.Errorf("%s: %s", res.Status, string(bodyBytes))
-
-		return nil, fmt.Errorf("%s: %w", errUnableToRevokeAccessToken, bodyErr)
+		return nil, fmt.Errorf(
+			"%s: %w",
+			errUnableToRevokeAccessToken,
+			boundedUpstreamError(res.Status, res.Body),
+		)
 	}
+
+	// Drain small response bodies (such as GitHub's 401 JSON body) so the HTTP
+	// transport can reuse the underlying connection.
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxErrorResponseBytes))
 
 	return &logical.Response{}, nil
 }
