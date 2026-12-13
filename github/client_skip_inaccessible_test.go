@@ -247,11 +247,11 @@ func TestClient_Token_SkipInaccessibleRepositories(t *testing.T) {
 			ts := httptest.NewServer(tc.fixture.handler(t))
 			defer ts.Close()
 
-			client, err := NewClient(&Config{
+			client, err := newClient(&Config{
 				AppID:   testAppID1,
 				PrvKey:  testPrvKeyValid,
 				BaseURL: ts.URL,
-			})
+			}, true)
 			assert.NilError(t, err)
 
 			tc.tokReq.SkipInaccessibleRepositories = tc.skip
@@ -302,7 +302,7 @@ func TestClient_Token_UninstalledRepositoryCache(t *testing.T) {
 	ts := httptest.NewServer(fixture.handler(t))
 	defer ts.Close()
 
-	client, err := NewClient(&Config{AppID: testAppID1, PrvKey: testPrvKeyValid, BaseURL: ts.URL})
+	client, err := newClient(&Config{AppID: testAppID1, PrvKey: testPrvKeyValid, BaseURL: ts.URL}, true)
 	assert.NilError(t, err)
 
 	mint := func(repos ...string) (*logical.Response, error) {

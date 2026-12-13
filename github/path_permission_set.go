@@ -56,6 +56,13 @@ const (
 	errUnableToGetPermissionSet       = Error("unable to get permission set")
 )
 
+const (
+	keyAfter  = "after"
+	descAfter = "Optional entry to begin listing after, not required to exist."
+	keyLimit  = "limit"
+	descLimit = "Optional maximum number of entries to return."
+)
+
 // PermissionSet models the data and methods needed for storing and retrieving
 // permission sets in Vault.
 type PermissionSet struct {
@@ -146,16 +153,16 @@ func (b *backend) pathPermissionSet() *framework.Path {
 		ExistenceCheck: b.pathPermissionSetExistenceCheck,
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.DeleteOperation: &framework.PathOperation{
-				Callback: b.pathPermissionSetDelete,
+				Callback: withFieldValidator(b.pathPermissionSetDelete),
 			},
 			logical.ReadOperation: &framework.PathOperation{
-				Callback: b.pathPermissionSetRead,
+				Callback: withFieldValidator(b.pathPermissionSetRead),
 			},
 			logical.CreateOperation: &framework.PathOperation{
-				Callback: b.pathPermissionSetCreateUpdate,
+				Callback: withFieldValidator(b.pathPermissionSetCreateUpdate),
 			},
 			logical.UpdateOperation: &framework.PathOperation{
-				Callback: b.pathPermissionSetCreateUpdate,
+				Callback: withFieldValidator(b.pathPermissionSetCreateUpdate),
 			},
 		},
 		HelpSynopsis:    pathPermissionSetHelpSyn,
@@ -167,9 +174,21 @@ func (b *backend) pathPermissionSetList() *framework.Path {
 	// Paths for listing configured permission sets.
 	return &framework.Path{
 		Pattern: fmt.Sprintf("%s?/?", pathPatternPermissionSets),
+		Fields: map[string]*framework.FieldSchema{
+			keyAfter: {
+				Type:        framework.TypeString,
+				Description: descAfter,
+				Query:       true,
+			},
+			keyLimit: {
+				Type:        framework.TypeInt,
+				Description: descLimit,
+				Query:       true,
+			},
+		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ListOperation: &framework.PathOperation{
-				Callback: b.pathPermissionSetListRead,
+				Callback: withFieldValidator(b.pathPermissionSetListRead),
 			},
 		},
 		HelpSynopsis:    pathListPermissionSetHelpSyn,
@@ -192,12 +211,11 @@ func (b *backend) pathPermissionSetRead(
 	}
 
 	data := map[string]any{
-		keyInstallationID: ps.TokenRequest.InstallationID,
-		keyOrgName:        ps.TokenRequest.OrgName,
-		keyRepos:          ps.TokenRequest.Repositories,
-		keyRepoIDs:        ps.TokenRequest.RepositoryIDs,
-		keyPerms:          ps.TokenRequest.Permissions,
-
+		keyInstallationID:               ps.TokenRequest.InstallationID,
+		keyOrgName:                      ps.TokenRequest.OrgName,
+		keyRepos:                        ps.TokenRequest.Repositories,
+		keyRepoIDs:                      ps.TokenRequest.RepositoryIDs,
+		keyPerms:                        ps.TokenRequest.Permissions,
 		keySkipInaccessibleRepositories: ps.TokenRequest.SkipInaccessibleRepositories,
 	}
 
@@ -212,15 +230,15 @@ func (b *backend) pathPermissionSetDelete(
 	nameRaw := d.Get("name")
 	psName := nameRaw.(string)
 
+	b.permissionsetLock.Lock()
+	defer b.permissionsetLock.Unlock()
+
 	_, err := getPermissionSet(ctx, psName, req.Storage)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", errUnableToGetPermissionSet, psName, err)
 	}
 
-	b.permissionsetLock.Lock()
-	defer b.permissionsetLock.Unlock()
-
-	if err = req.Storage.Delete(ctx, fmt.Sprintf("permissionset/%s", nameRaw)); err != nil {
+	if err = req.Storage.Delete(ctx, fmt.Sprintf("permissionset/%s", psName)); err != nil {
 		return nil, err
 	}
 
@@ -233,21 +251,14 @@ func (b *backend) pathPermissionSetCreateUpdate(
 	nameRaw := d.Get("name")
 	name := nameRaw.(string)
 
-	ps, err := getPermissionSet(ctx, name, req.Storage)
-	if err != nil {
-		return nil, err
+	ps := &PermissionSet{
+		Name: name,
+		TokenRequest: &tokenRequest{
+			InstallationID:               d.Get(keyInstallationID).(int),
+			OrgName:                      d.Get(keyOrgName).(string),
+			SkipInaccessibleRepositories: d.Get(keySkipInaccessibleRepositories).(bool),
+		},
 	}
-
-	if ps == nil {
-		ps = &PermissionSet{
-			Name:         name,
-			TokenRequest: new(tokenRequest),
-		}
-	}
-
-	ps.TokenRequest.InstallationID = d.Get(keyInstallationID).(int)
-	ps.TokenRequest.OrgName = d.Get(keyOrgName).(string)
-	ps.TokenRequest.SkipInaccessibleRepositories = d.Get(keySkipInaccessibleRepositories).(bool)
 
 	if ps.TokenRequest.InstallationID == 0 && ps.TokenRequest.OrgName == "" {
 		return logical.ErrorResponse(
@@ -257,22 +268,32 @@ func (b *backend) pathPermissionSetCreateUpdate(
 		), nil
 	}
 
-	if err = setConstraints(d, &ps.TokenRequest.tokenConstraints); err != nil {
+	if err := setConstraints(d, &ps.TokenRequest.tokenConstraints); err != nil {
 		return logical.ErrorResponse(err.Error()), nil
 	}
 
-	// Save permissions set
-	if err = ps.save(ctx, req.Storage); err != nil {
-		return logical.ErrorResponse(err.Error()), nil
+	b.permissionsetLock.Lock()
+	defer b.permissionsetLock.Unlock()
+
+	if _, err := getPermissionSet(ctx, name, req.Storage); err != nil {
+		return nil, err
+	}
+
+	// Save permissions set.
+	if err := ps.save(ctx, req.Storage); err != nil {
+		return nil, err
 	}
 
 	return nil, nil
 }
 
 func (b *backend) pathPermissionSetListRead(
-	ctx context.Context, req *logical.Request, _ *framework.FieldData,
+	ctx context.Context, req *logical.Request, d *framework.FieldData,
 ) (*logical.Response, error) {
-	permissionsets, err := req.Storage.List(ctx, "permissionset/")
+	after := d.Get(keyAfter).(string)
+	limit := d.Get(keyLimit).(int)
+
+	permissionsets, err := req.Storage.ListPage(ctx, "permissionset/", after, limit)
 	if err != nil {
 		return nil, err
 	}

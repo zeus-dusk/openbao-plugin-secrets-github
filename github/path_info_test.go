@@ -10,9 +10,24 @@ import (
 	"gotest.tools/assert"
 )
 
-// TestBackend_PathInfoRead is not parallel because it writes package globals
-// that parallel tests read, such as projectName in every GitHub request.
 func TestBackend_PathInfoRead(t *testing.T) {
+	origVersion := version.Version
+	origRevision := version.Revision
+	origBranch := version.Branch
+	origBuildUser := version.BuildUser
+	origBuildDate := version.BuildDate
+	origProjectName := projectName
+	origProjectDocs := projectDocs
+	t.Cleanup(func() {
+		version.Version = origVersion
+		version.Revision = origRevision
+		version.Branch = origBranch
+		version.BuildUser = origBuildUser
+		version.BuildDate = origBuildDate
+		projectName = origProjectName
+		projectDocs = origProjectDocs
+	})
+
 	testInfo := map[string]string{
 		"project_name":   "testProjectName",
 		"project_docs":   "https://test.project.docs.com",

@@ -1,25 +1,18 @@
 # Hardened build patches
 
 Base: `rknightion/openbao-plugin-secrets-github` (fork of `martinbaillie/vault-plugin-secrets-github`),
-v0.1.6 line. Diff vs base is the OpenBao SDK port only (import rewrites, standby-header
-forwarding, label constants) — no functional changes beyond the cherry-picks below.
+v0.2.0 line. Earlier v0.1.6 security cherry-picks (empty token constraints, `base_url`
+private-key guard, nil-client race, revocation failure metrics/logs, test races) are now
+upstream in v0.2.0, along with lease lifecycle hardening (#279) and issuer-bound
+revocation / HTTPS-only `base_url` / bounded responses & redirects (#296).
 
-Security cherry-picks applied on top of the base branch:
+Fork-specific patches carried on top of v0.2.0:
 
-| Local | Upstream | Purpose |
-|---|---|---|
-| b099cda | e84e769 | Reject empty token constraints (prevents accidental installation-wide mints) |
-| f289686 | — | Require private key when changing base URL |
-| ad662e1 | — | Fix nil client when config changes during client creation |
-| 112d04c | — | Record revocation failures in metrics and logs |
-| 546adde | #168 | Skip inaccessible repositories when minting constrained tokens |
-| 15538fe | — | Fix race on project name in tests |
-| fc699ae | — | Fix race in revocation metric test |
+| Purpose | Notes |
+|---|---|
+| Skip inaccessible repositories when minting constrained tokens (upstream #168) | `github/client.go`, `github/path_token.go`, `github/path_permission_set.go`, `github/path_token_permission_set.go`, `github/path_metrics.go`, `github/client_skip_inaccessible_test.go` (uses `url.PathEscape` + bounded metric counter) |
+| Non-credential test fixture tokens | `github/client_test.go` & `github/integration_test.go` fake tokens replaced with `jit-fake-token-...` so push protection does not flag the repo |
 
-Test fixtures: `github/client_test.go` fake token/hash replaced with a non-credential
-pattern (`jit-fake-token-...`) so push protection does not flag the repo. Tests pass
-unchanged with the substituted constants.
-
-Build: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` (Go 1.27.4).
+Build: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` (Go 1.27.5).
 Image: `Containerfile.hardened` (FROM scratch), built by
 `.github/workflows/hardened-image.yml` → `ghcr.io/zeus-dusk/openbao-plugin-secrets-github`.

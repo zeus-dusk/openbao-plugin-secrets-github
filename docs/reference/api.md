@@ -71,6 +71,23 @@ returned).
 
 Removes the stored configuration and invalidates the cached GitHub client. No response body.
 
+## `GET /github/installations`
+
+Lists every GitHub App installation associated with the configured App. Requires normal OpenBao
+authentication and policy authorization (unlike `github/info` and `github/metrics`, it is not
+unauthenticated). Only `GET` (`bao read`) is supported.
+
+**Parameters:** none. Any supplied field is rejected with HTTP 400 (`unknown field` / `unknown fields`).
+
+**Response:** a map of GitHub account or organization login names (`account.login`, string) to their
+numeric App installation IDs (`id`, int). The engine follows GitHub `Link` (`rel="next"`)
+pagination headers automatically and combines all pages into a single response.
+
+**Errors:** returns an error if the engine is unconfigured or client initialisation fails, if reading
+config from storage fails, or if GitHub's `GET /app/installations` API call fails, returns
+undecodable JSON, or returns a non-2xx status (in which case GitHub's HTTP status and response body
+are included verbatim).
+
 ## `POST /github/token`
 
 Mint a GitHub App installation token with a caller-specified scope. `GET`, `POST` and the
@@ -89,6 +106,11 @@ fresh token just as a write does, regardless of HTTP verb.
 
 At least one of `installation_id` or `org_name` is required; omitting both returns an error
 response (not an OpenBao-level 400 — a `logical.ErrorResponse`).
+
+`repositories`, `repository_ids`, and `permissions` are optional: omit a field to leave that
+dimension unconstrained. Passing an explicit empty value (`[]`, `{}`, `""`, or `null`) returns an
+HTTP 400 error response rather than minting an unconstrained token, because GitHub treats a missing
+constraint as full installation access and OpenBao policy `allowed_parameters` permits empty lists.
 
 **Response fields:** the GitHub installation access token API response (`token`, `expires_at`,
 `permissions`, `repositories`, etc. — see
@@ -119,6 +141,10 @@ Store, inspect, or remove a named, fixed token request. See
 Same field set as `github/token` above (`installation_id`, `org_name`, `repositories`,
 `repository_ids`, `permissions`), stored under `:name` rather than used immediately. `CREATE` and
 `UPDATE` are equivalent — writing an existing name overwrites the stored request.
+
+Passing an explicit empty value (`[]`, `{}`, `""`, or `null`) for `repositories`, `repository_ids`,
+or `permissions` returns an HTTP 400 error response without saving the permission set; omit a
+constraint field to leave it unconstrained.
 
 ### `GET /github/permissionset/:name` (read)
 

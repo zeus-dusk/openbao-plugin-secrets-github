@@ -18,7 +18,10 @@ const backendHelp = `
 GitHub Apps Token Backend
 `
 
-const backendSecretType = "github_token"
+const (
+	backendSecretType = "github_token"
+	keyRevocationURL  = "revocation_url"
+)
 
 const (
 	errBackendConfigNil = Error("backend configuration was nil")
@@ -30,6 +33,10 @@ const (
 type backend struct {
 	*framework.Backend
 
+	// allowInsecureHTTP is a process-level development override captured when
+	// the backend starts; it cannot be changed through an OpenBao request.
+	allowInsecureHTTP bool
+
 	// The actual GitHub client and a lock used for controlling access allowing
 	// for safe rotation if the mounted configuration changes.
 	client     *Client
@@ -40,13 +47,14 @@ type backend struct {
 
 // Factory creates a configured logical.Backend for the GitHub plugin.
 func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend, error) {
-	b := new(backend)
+	b := &backend{allowInsecureHTTP: insecureHTTPAllowed()}
 
 	b.Backend = &framework.Backend{
 		Help:        strings.TrimSpace(backendHelp),
 		BackendType: logical.TypeLogical,
 		PathsSpecial: &logical.Paths{
 			Unauthenticated: []string{pathPatternInfo, pathPatternMetrics},
+			SealWrapStorage: []string{pathPatternConfig},
 		},
 		Paths: []*framework.Path{
 			b.pathInfo(),
@@ -65,12 +73,17 @@ func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend,
 					Type:        framework.TypeString,
 					Description: "GitHub token.",
 				},
+				keyRevocationURL: {
+					Type:        framework.TypeString,
+					Description: "Immutable GitHub token revocation URL.",
+				},
 			},
 			// Allow explicit GitHub token revocation via the Vault lease API.
 			Revoke: b.Revoke,
 			// NOTE: Unfortunately GitHub has no mechanism for renewing tokens.
 			// Renew:
 		}},
+		Clean:          b.clean,
 		Invalidate:     b.Invalidate,
 		RunningVersion: projectVersion,
 	}
@@ -89,14 +102,27 @@ func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend,
 	return b, nil
 }
 
+// clean releases backend resources when the plugin is unloaded.
+func (b *backend) clean(_ context.Context) {
+	b.resetClient()
+}
+
 // Invalidate resets the plugin. It is called when a key is updated via
 // replication.
 func (b *backend) Invalidate(_ context.Context, key string) {
 	if key == pathPatternConfig {
 		// Configuration has changed so reset the client.
-		b.clientLock.Lock()
+		b.resetClient()
+	}
+}
+
+func (b *backend) resetClient() {
+	b.clientLock.Lock()
+	defer b.clientLock.Unlock()
+
+	if b.client != nil {
+		b.client.CloseIdleConnections()
 		b.client = nil
-		b.clientLock.Unlock()
 	}
 }
 
@@ -125,27 +151,28 @@ func (b *backend) Config(ctx context.Context, s logical.Storage) (*Config, error
 // to configuration updates are safely handled. Users are expected to use the
 // returned closer when finished.
 func (b *backend) Client(ctx context.Context, s logical.Storage) (*Client, func(), error) {
-	b.clientLock.RLock()
+	for {
+		b.clientLock.RLock()
 
-	if b.client != nil {
-		return b.client, func() { b.clientLock.RUnlock() }, nil
+		if b.client != nil {
+			return b.client, func() { b.clientLock.RUnlock() }, nil
+		}
+
+		b.clientLock.RUnlock()
+
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+
+		if err := b.createClient(ctx, s); err != nil {
+			return nil, nil, err
+		}
 	}
-
-	b.clientLock.RUnlock()
-
-	client, err := b.createClient(ctx, s)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	b.clientLock.RLock()
-
-	return client, func() { b.clientLock.RUnlock() }, nil
 }
 
-// createClient returns the current client, or creates one from the stored
-// configuration if there is none.
-func (b *backend) createClient(ctx context.Context, s logical.Storage) (*Client, error) {
+// createClient creates and caches a client from the stored configuration if
+// there is none.
+func (b *backend) createClient(ctx context.Context, s logical.Storage) error {
 	// Acquire a globally exclusive lock to close any connections and create a
 	// new client.
 	//
@@ -155,17 +182,17 @@ func (b *backend) createClient(ctx context.Context, s logical.Storage) (*Client,
 	defer b.clientLock.Unlock()
 
 	if b.client != nil {
-		return b.client, nil
+		return nil
 	}
 
 	config, err := b.Config(ctx, s)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	client, err := NewClient(config)
+	client, err := newClient(config, b.allowInsecureHTTP)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", errClientCreate, err)
+		return fmt.Errorf("%s: %w", errClientCreate, err)
 	}
 
 	b.client = client
@@ -175,5 +202,5 @@ func (b *backend) createClient(ctx context.Context, s logical.Storage) (*Client,
 		"app_id", strconv.Itoa(config.AppID),
 	)
 
-	return client, nil
+	return nil
 }

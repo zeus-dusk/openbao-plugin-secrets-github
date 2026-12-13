@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -10,31 +11,17 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Revoke will handle Vault lease revocations for GitHub tokens by sending a
-// token revocation request upstream to the configured GitHub.
+const (
+	errMissingRevocationURL = Error("missing token revocation URL")
+)
+
+// Revoke handles lease revocations by sending the token only to the GitHub
+// revocation URL recorded when the lease was issued.
 func (b *backend) Revoke(
 	ctx context.Context, req *logical.Request, d *framework.FieldData,
 ) (resp *logical.Response, retErr error) {
-	client, done, err := b.Client(ctx, req.Storage)
-	if err != nil {
-		return nil, err
-	}
-
-	defer done()
-
-	// Safely parse the token from interface type.
-	var token string
-	{
-		var tokenIface any
-
-		if tokenIface, _, err = d.GetOkErr("token"); err != nil {
-			return nil, err
-		}
-
-		token = tokenIface.(string)
-	}
-
-	// Instrument and log the token API call, recording status and duration.
+	// Instrument and log every revocation attempt, including client setup and
+	// token extraction failures.
 	defer func(begin time.Time) {
 		duration := time.Since(begin)
 		b.Logger().Debug("attempted to revoke an installation token",
@@ -46,5 +33,57 @@ func (b *backend) Revoke(
 		}).Observe(duration.Seconds())
 	}(time.Now())
 
+	token, err := extractRevokeToken(req, d)
+	if err != nil {
+		return nil, err
+	}
+
+	if req == nil || req.Secret == nil {
+		return nil, errMissingRevocationURL
+	}
+
+	raw, _ := req.Secret.InternalData[keyRevocationURL].(string)
+	if raw == "" {
+		return nil, errMissingRevocationURL
+	}
+
+	client, err := newRevocationClient(raw, b.allowInsecureHTTP)
+	if err != nil {
+		return nil, err
+	}
+	defer client.CloseIdleConnections()
+
 	return client.RevokeToken(ctx, token)
+}
+
+func extractRevokeToken(req *logical.Request, d *framework.FieldData) (string, error) {
+	if req != nil && req.Secret != nil {
+		if raw, exists := req.Secret.InternalData["token"]; exists {
+			return nonEmptyTokenString(raw)
+		}
+	}
+
+	if d == nil {
+		return "", errMissingRevokeToken
+	}
+
+	tokenIface, ok, err := d.GetOkErr("token")
+	if err != nil {
+		return "", err
+	}
+
+	if !ok {
+		return "", errMissingRevokeToken
+	}
+
+	return nonEmptyTokenString(tokenIface)
+}
+
+func nonEmptyTokenString(raw any) (string, error) {
+	token, ok := raw.(string)
+	if !ok || strings.TrimSpace(token) == "" {
+		return "", errMissingRevokeToken
+	}
+
+	return token, nil
 }

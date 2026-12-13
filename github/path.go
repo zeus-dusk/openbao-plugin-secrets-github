@@ -56,26 +56,39 @@ func validateFields(req *logical.Request, data *framework.FieldData) error {
 // It rejects constraints that are sent but empty. GitHub treats a missing
 // constraint as no constraint, and the plugin drops empty constraints from its
 // request to GitHub. An empty value would therefore mint a token with all of
-// the installation's access. Vault policy 'allowed_parameters' accepts an empty
-// list, so policy does not stop this.
+// the installation's access. OpenBao policy 'allowed_parameters' accepts an
+// empty list, so policy does not stop this.
 func setConstraints(d *framework.FieldData, c *tokenConstraints) error {
+	next := *c
+
 	if v, ok := d.GetOk(keyPerms); ok {
-		if c.Permissions = v.(map[string]string); len(c.Permissions) == 0 {
+		perms := v.(map[string]string)
+		if len(perms) == 0 {
 			return fmt.Errorf("%s %w", keyPerms, errEmptyConstraint)
 		}
+
+		next.Permissions = perms
 	}
 
 	if v, ok := d.GetOk(keyRepoIDs); ok {
-		if c.RepositoryIDs = v.([]int); len(c.RepositoryIDs) == 0 {
+		repoIDs := v.([]int)
+		if len(repoIDs) == 0 {
 			return fmt.Errorf("%s %w", keyRepoIDs, errEmptyConstraint)
 		}
+
+		next.RepositoryIDs = repoIDs
 	}
 
 	if v, ok := d.GetOk(keyRepos); ok {
-		if c.Repositories = v.([]string); len(c.Repositories) == 0 {
+		repos := v.([]string)
+		if len(repos) == 0 {
 			return fmt.Errorf("%s %w", keyRepos, errEmptyConstraint)
 		}
+
+		next.Repositories = repos
 	}
+
+	*c = next
 
 	return nil
 }

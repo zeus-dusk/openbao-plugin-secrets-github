@@ -24,7 +24,7 @@ const (
 	keyPrvKey                     = "prv_key"
 	descPrvKey                    = "Private key for signing GitHub access token requests (JWTs)."
 	keyBaseURL                    = "base_url"
-	descBaseURL                   = "Base URL for API requests (defaults to the public GitHub API)."
+	descBaseURL                   = "HTTPS base URL for API requests (defaults to the public GitHub API)."
 	keyExcludeRepositoryMetadata  = "exclude_repository_metadata"
 	descExcludeRepositoryMetadata = "Minimise token response 'data.repositories' content to 'data.repositories.*.names'"
 )
@@ -52,6 +52,9 @@ func (b *backend) pathConfig() *framework.Path {
 				Type:        framework.TypeString,
 				Description: descPrvKey,
 				Required:    true,
+				DisplayAttrs: &framework.DisplayAttributes{
+					Sensitive: true,
+				},
 			},
 			keyExcludeRepositoryMetadata: {
 				Type:        framework.TypeBool,
@@ -123,7 +126,7 @@ func (b *backend) pathConfigWrite(
 	}
 
 	// Update the configuration.
-	changed, err := c.Update(d)
+	changed, err := c.update(d, b.allowInsecureHTTP)
 	if err != nil {
 		return nil, logical.CodedError(400, err.Error())
 	}

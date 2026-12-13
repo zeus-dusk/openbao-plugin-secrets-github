@@ -3,12 +3,10 @@ package github
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 // pathPatternToken is the string used to define the base path of the token
@@ -140,8 +138,11 @@ func (b *backend) pathTokenWrite(
 		return logical.ErrorResponse(err.Error()), nil
 	}
 
+	hasInstallationID := tokReq.InstallationID != 0
+	hasOrgName := tokReq.OrgName != ""
+
 	// Instrument and log the token API call, recording status, duration and
-	// whether any constraints (permissions, repository IDs) were requested.
+	// whether any parameters or constraints were requested.
 	defer func(begin time.Time) {
 		duration := time.Since(begin)
 		b.Logger().Debug("attempted to create a new installation token",
@@ -153,14 +154,13 @@ func (b *backend) pathTokenWrite(
 			"repository_ids", fmt.Sprint(tokReq.RepositoryIDs),
 			"repositories", fmt.Sprint(tokReq.Repositories),
 		)
-		requestDuration.With(prometheus.Labels{
-			labelSuccess:      strconv.FormatBool(err == nil),
-			keyOrgName:        tokReq.OrgName,
-			keyInstallationID: fmt.Sprint(tokReq.InstallationID),
-			keyPerms:          strconv.FormatBool(len(tokReq.Permissions) > 0),
-			keyRepoIDs:        strconv.FormatBool(len(tokReq.RepositoryIDs) > 0),
-			keyRepos:          strconv.FormatBool(len(tokReq.Repositories) > 0),
-		}).Observe(duration.Seconds())
+		observeTokenRequest(
+			err == nil && (res == nil || !res.IsError()),
+			hasInstallationID,
+			hasOrgName,
+			tokReq.tokenConstraints,
+			duration,
+		)
 	}(time.Now())
 
 	// Perform the token request.
@@ -187,9 +187,7 @@ func (b *backend) recordSkippedRepositories(res *logical.Response, tokReq *token
 		"org_name", tokReq.OrgName,
 		"installation_id", fmt.Sprint(tokReq.InstallationID),
 	)
-	skippedRepositories.With(prometheus.Labels{
-		keyInstallationID: fmt.Sprint(tokReq.InstallationID),
-	}).Add(float64(len(skipped)))
+	skippedRepositories.Add(float64(len(skipped)))
 }
 
 // pathTokenExistenceCheck always returns false to force the Create path. This
