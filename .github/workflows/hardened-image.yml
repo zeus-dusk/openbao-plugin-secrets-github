@@ -30,7 +30,7 @@ jobs:
         # paths are embedded, so every push changes the sha while the version
         # stays put — the control-repo promotion lane fail-closes on that
         # (version unchanged, sha differs = tag reuse).
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o openbao-plugin-secrets-github .
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags "-s -w -X github.com/rknightion/openbao-plugin-secrets-github/github.projectName=openbao-plugin-secrets-github" -o openbao-plugin-secrets-github .
       - name: Record binary checksum
         run: sha256sum openbao-plugin-secrets-github | tee binary.sha256
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

@@ -10,7 +10,7 @@ import (
 
 // Linker-provided project/build information.
 var (
-	projectName string
+	projectName = "openbao-plugin-secrets-github"
 	projectDocs string
 )
 
