@@ -486,7 +486,8 @@ func (c *Client) tokenSkippingInaccessible(
 	return res, nil
 }
 
-func (c *Client) mint(ctx context.Context, tokReq *tokenRequest) (*logical.Response, int, error) { //nolint:cyclop,funlen
+//nolint:cyclop,funlen
+func (c *Client) mint(ctx context.Context, tokReq *tokenRequest) (*logical.Response, int, error) {
 	accessTokenURL, err := c.accessTokenURLForInstallationID(tokReq.InstallationID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s: %w", errUnableToBuildAccessTokenURL, err)
