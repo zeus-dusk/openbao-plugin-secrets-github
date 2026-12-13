@@ -617,7 +617,7 @@ func (c *Client) installationOrg(ctx context.Context, tokReq *tokenRequest) (str
 // repositoryInstalled reports whether the App is installed on the repository,
 // using the App-authenticated repository installation endpoint.
 func (c *Client) repositoryInstalled(ctx context.Context, org, repo string) (bool, error) {
-	u := c.baseURL.JoinPath("repos", org, repo, "installation")
+	u := c.baseURL.JoinPath("repos", url.PathEscape(org), url.PathEscape(repo), "installation")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
