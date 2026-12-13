@@ -18,12 +18,12 @@ const (
 	// names for ease of marshalling.
 	//
 	// [1]: https://git.io/JsQ7n
-	keyRepos           = "repositories"
-	descRepos          = "The repository names that the token should have access to."
-	keyRepoIDs         = "repository_ids"
-	descRepoIDs        = "The IDs of the repositories that the token can access."
-	keyOrgName         = "org_name" // NOTE: Not a real API attribute.
-	descOrgName        = "The organization name with App installation."
+	keyRepos                         = "repositories"
+	descRepos                        = "The repository names that the token should have access to."
+	keyRepoIDs                       = "repository_ids"
+	descRepoIDs                      = "The IDs of the repositories that the token can access."
+	keyOrgName                       = "org_name" // NOTE: Not a real API attribute.
+	descOrgName                      = "The organization name with App installation."
 	keyPerms                         = "permissions"
 	descPerms                        = "The permissions granted to the token."
 	keySkipInaccessibleRepositories  = "skip_inaccessible_repositories"

@@ -211,10 +211,10 @@ func (b *backend) pathPermissionSetRead(
 	}
 
 	data := map[string]any{
-		keyInstallationID: ps.TokenRequest.InstallationID,
-		keyOrgName:        ps.TokenRequest.OrgName,
-		keyRepos:          ps.TokenRequest.Repositories,
-		keyRepoIDs:        ps.TokenRequest.RepositoryIDs,
+		keyInstallationID:               ps.TokenRequest.InstallationID,
+		keyOrgName:                      ps.TokenRequest.OrgName,
+		keyRepos:                        ps.TokenRequest.Repositories,
+		keyRepoIDs:                      ps.TokenRequest.RepositoryIDs,
 		keyPerms:                        ps.TokenRequest.Permissions,
 		keySkipInaccessibleRepositories: ps.TokenRequest.SkipInaccessibleRepositories,
 	}
