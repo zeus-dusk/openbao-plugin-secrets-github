@@ -73,7 +73,7 @@ jobs:
       contents: read
       security-events: write
       actions: read
-    uses: rknightion/.github/.github/workflows/zizmor.yml@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+    uses: rknightion/.github/.github/workflows/zizmor.yml@3d84474449720d69e060c5111a4c55aa484eb628 # v1.52.1
     with:
       enforce: true
 
