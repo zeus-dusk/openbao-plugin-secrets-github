@@ -65,7 +65,7 @@ jobs:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@3d84474449720d69e060c5111a4c55aa484eb628 # v1.52.1
 
   # zizmor fails a pull request on any finding (enforce); push runs upload SARIF instead.
   zizmor:
